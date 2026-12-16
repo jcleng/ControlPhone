@@ -21,3 +21,8 @@ native/.vs/
 *.tmp
 Thumbs.db
 desktop.ini
+
+# bản Linux (Python)
+__pycache__/
+*.pyc
+.pytest_cache/
