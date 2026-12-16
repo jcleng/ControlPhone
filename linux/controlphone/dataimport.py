@@ -28,11 +28,25 @@ def _norm(p: str | Path) -> str:
 def find_previous(own_data_dir: str | Path | None = None, exe_dir: str | Path | None = None, user_folders: bool = True) -> list[Candidate]:
     own = _norm(own_data_dir or (STORE_DIR[0] if STORE_DIR else Path.cwd()))
     found: dict[str, Candidate] = {}
-    home = Path(os.path.expanduser("~"))
+    homes = [Path(os.path.expanduser("~"))]
+    try:
+        # Inside Flatpak $HOME points at the private ~/.var/app/<id> directory, while the
+        # host home (with the user's Downloads/Desktop/Documents) is the passwd entry home.
+        import pwd
+
+        real = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        if real not in homes:
+            homes.append(real)
+    except Exception:  # noqa: BLE001
+        pass
     exe = Path(exe_dir) if exe_dir else Path.cwd()
     roots: list[tuple[Path, bool]] = [(exe.parent, False), (exe.parent.parent, False)]
     if user_folders:
-        roots += [(home / x, True) for x in ("Downloads", "Desktop", "Documents")]
+        for home in homes:
+            for name in ("Downloads", "Desktop", "Documents"):
+                d = home / name
+                if d.is_dir() and all(d != r for r, _ in roots):
+                    roots.append((d, True))
 
     def try_dir(d: Path) -> None:
         data = d / "data"

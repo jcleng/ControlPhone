@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ControlPhone
+Name[vi]=ControlPhone
+Comment=Control many Android phones from your Linux desktop
+Comment[vi]=Điều khiển nhiều điện thoại Android từ máy tính Linux
+Exec=controlphone-wrapper
+Icon=io.github.jcleng.ControlPhone
+Terminal=false
+Categories=Utility;Development;
+Keywords=android;adb;scrcpy;phone;device;control;
+StartupNotify=true

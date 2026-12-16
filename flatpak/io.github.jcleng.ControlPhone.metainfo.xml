@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.jcleng.ControlPhone</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>ControlPhone</name>
+  <summary>Control many Android phones from your PC</summary>
+  <summary xml:lang="vi">Điều khiển nhiều điện thoại Android từ máy tính</summary>
+  <description>
+    <p>ControlPhone is a free, open-source control center for many Android phones at once. See every phone live in a grid, control one phone or a whole group in sync, and manage connections and files with ADB.</p>
+    <ul>
+      <li>Live screen grid with a large high-quality view for one phone</li>
+      <li>Mouse and keyboard input, clipboard paste to selected phones</li>
+      <li>Automatic group sync when two or more phones are selected</li>
+      <li>USB and Wi-Fi ADB connections, LAN scan and pairing code</li>
+      <li>Batch tools: install APK, push files, ADB shell, screenshots, apps, reboot</li>
+      <li>Recovery (TWRP) screen support, PC input-only keyboard mode and more</li>
+    </ul>
+    <p>Video is decoded locally with FFmpeg (PyAV); no accounts, ads or telemetry.</p>
+  </description>
+  <launchable type="desktop-id">io.github.jcleng.ControlPhone.desktop</launchable>
+  <provides>
+    <binary>controlphone-wrapper</binary>
+  </provides>
+  <url type="homepage">https://github.com/jcleng/ControlPhone</url>
+  <developer id="io.github.jcleng">
+    <name>jcleng</name>
+  </developer>
+  <categories>
+    <category>Utility</category>
+    <category>Development</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="2.2.5" date="2026-12-16">
+      <description>
+        <p>Linux port of the native ControlPhone 2 UI with Python, PySide6 and PyAV.</p>
+      </description>
+    </release>
+  </releases>
+</component>

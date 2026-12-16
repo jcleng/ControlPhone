@@ -1,0 +1,40 @@
+#!/bin/sh
+# ControlPhone launcher for Flatpak.
+#
+# Layout inside the sandbox (matches the repository checkout layout so the app's
+# REPO_ROOT-relative lookups for translations, recovery helpers, keyboard APK and
+# scrcpy-server keep working without special-casing Flatpak):
+#   /app/controlphone/linux/controlphone/...
+#   /app/controlphone/public/js/lang/*.js
+#   /app/controlphone/native/recovery/cprec-*
+#   /app/controlphone/native/keyboard/ControlPhoneKeyboard.apk
+#   /app/controlphone/vendor/scrcpy-linux-x86_64-v5.0/scrcpy-server
+#   /app/bin/adb
+set -eu
+
+APP_ROOT=/app/controlphone
+SITE_PACKAGES=/app/lib/python3.13/site-packages
+DATA_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/controlphone"
+
+mkdir -p "$DATA_ROOT"
+
+# The freedesktop 25.08 runtime ships Python 3.13 (without pip); wheel contents were
+# installed into /app/lib/python3.13/site-packages during the build.
+export PYTHONPATH="$APP_ROOT/linux:$SITE_PACKAGES${PYTHONPATH:+:$PYTHONPATH}"
+export PATH="/app/bin:$PATH"
+export ADB=/app/bin/adb
+
+# Keep adb's private key inside the sandbox home (adb uses $HOME/.android).
+# Make the host's usual user folders reachable from the private Flatpak home so
+# file dialogs and data import find them directly. --filesystem=home is granted
+# in the manifest.
+REAL_HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+if [ -n "$REAL_HOME" ] && [ "$REAL_HOME" != "$HOME" ] && [ -d "$REAL_HOME" ]; then
+  for d in Downloads Desktop Documents Pictures; do
+    if [ -d "$REAL_HOME/$d" ] && [ ! -e "$HOME/$d" ]; then
+      ln -s "$REAL_HOME/$d" "$HOME/$d" 2>/dev/null || true
+    fi
+  done
+fi
+
+exec python3 -m controlphone --data-dir "$DATA_ROOT" "$@"

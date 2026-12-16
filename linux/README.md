@@ -107,6 +107,10 @@ linux/
   tests/test_ui_offscreen.py  offscreen Qt UI smoke tests (grid, selection, filters, viewer, recovery tile, single mode, mode window)
 ```
 
+## Flatpak
+
+Flatpak packaging lives in [`../flatpak/`](../flatpak/README.md) (manifest `io.github.jcleng.ControlPhone.yaml`). It bundles Python wheels, adb, scrcpy-server, recovery helpers, the keyboard APK and translations; build instructions and sandbox notes are in `flatpak/README.md`.
+
 ## Tests
 
 ```bash

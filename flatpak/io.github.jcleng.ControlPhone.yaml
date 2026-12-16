@@ -1,0 +1,186 @@
+# Flatpak manifest for ControlPhone (Linux Python UI)
+#
+# 构建方式：基于 org.freedesktop.Platform 25.08（运行时自带 Python 3.13），
+# 直接安装 PyPI 上的预编译 wheel（PySide6-Essentials / shiboken6 / PyAV / numpy），
+# 不编译 Qt、FFmpeg。同时打包 scrcpy-server 5.0、Android platform-tools 的 adb、
+# recovery helper（cprec-arm64 / cprec-arm）、PC 键盘 APK 以及网页版共用翻译文件。
+#
+# 应用代码来自本仓库（flatpak/ 的上一级目录），保持与仓库相同的目录布局安装到
+# /app/controlphone，使程序内按 REPO_ROOT 查找资源的逻辑继续有效。
+#
+# 上游项目：https://github.com/jcleng/ControlPhone
+id: io.github.jcleng.ControlPhone
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: controlphone-wrapper
+
+finish-args:
+  # 显示：Qt6 的 xcb 与 wayland 插件都可用。X11 与 Wayland 都无条件给出，
+  # 这样纯 X11 桌面和 Wayland 桌面（XWayland）下都能启动。
+  - --socket=x11
+  - --socket=wayland
+  - --share=ipc
+  # GPU / OpenGL（Qt 与预览画面渲染）
+  - --device=dri
+  # 手机访问：adb 需要 /dev/bus/usb 才能通过 USB 发现并连接实体手机
+  - --device=all
+  # 网络：WiFi / 无线调试 ADB、LAN 扫描、本地 adb server (127.0.0.1:5037)
+  - --share=network
+  # 文件选择：导入 APK / 推送文件 / 选择截图目录 / 导入旧版 data/config.json。
+  # Flatpak 的 $HOME 是沙箱私有目录，宿主的 home 通过这条权限可见（/home/<user>）。
+  - --filesystem=home
+  # Flatpak 沙箱默认只有 C.UTF-8；固定 UTF-8 环境，程序内界面语言在设置/顶栏里选。
+  - --env=LANG=C.UTF-8
+  - --env=LC_ALL=C.UTF-8
+
+modules:
+  # ---- Python 依赖（wheel，直接安装，无需编译）----
+  # 运行时 Python 为 freedesktop 25.08 的 Python 3.13（无 pip），构建沙箱的 SDK 带 pip。
+  # PySide6-Essentials 已包含 QtCore/QtGui/QtWidgets 及其 Qt 库与平台插件（xcb+wayland）。
+  - name: python3-dependencies
+    buildsystem: simple
+    build-commands:
+      - |
+        set -eu
+        pip3 install --verbose --no-index --no-deps --ignore-installed \
+          --prefix=${FLATPAK_DEST} --no-warn-script-location \
+          shiboken6-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl \
+          pyside6_essentials-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl \
+          av-19.1.0-cp312-abi3-manylinux_2_28_x86_64.whl \
+          numpy-2.5.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+        # 自检安装位置：运行时 Python 3.13 会从这里加载（wrapper 也显式加入 PYTHONPATH）
+        for p in PySide6 shiboken6 av numpy; do
+          test -d ${FLATPAK_DEST}/lib/python3.13/site-packages/$p
+        done
+    sources:
+      - type: file
+        url: https://files.pythonhosted.org/packages/09/5d/9312919bf4b9697d55eab81345e7e549e0d45f0414452ef7624782f5721e/shiboken6-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl
+        sha256: d03e14ac31e1c14929ac3962120000165a14d87ffef518c6b06457786c1b6f03
+        dest-filename: shiboken6-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl
+      - type: file
+        url: https://files.pythonhosted.org/packages/84/58/7ecca315073e1ef37bacc1d5afcf005cb91a9ca1c98224d17cfd7bb252f4/pyside6_essentials-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl
+        sha256: a00502f8690532b30eb5a40fc2b9268cb43448c668030812f29b542c09f5cec2
+        dest-filename: pyside6_essentials-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl
+      - type: file
+        url: https://files.pythonhosted.org/packages/ce/11/93c598ed5b6add25853444c65f0a7a74186d4f919d272ec20f27f28a9af4/av-19.1.0-cp312-abi3-manylinux_2_28_x86_64.whl
+        sha256: 11b038fd6a842030fb7d2bc9bb43c1fe3fe57009f98fe7c9ac9a5c26e1c4c190
+        dest-filename: av-19.1.0-cp312-abi3-manylinux_2_28_x86_64.whl
+      - type: file
+        url: https://files.pythonhosted.org/packages/40/d6/68dd5a83914bbcaf32b3165993f7955979916708cb0156d1e28231e18803/numpy-2.5.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+        sha256: 824025655df929268bfe6b47ed91a00d14209a6f760847cf150be446829e1ce4
+        dest-filename: numpy-2.5.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+
+  # ---- 中文字体 ----
+  # freedesktop runtime 自带 DejaVu / Liberation（拉丁、越南语、符号），但不含 CJK 字体。
+  # 界面支持简体/繁体中文，安装 Noto Sans CJK 到 /app/share/fonts 供 fontconfig 兜底。
+  - name: noto-cjk-font
+    buildsystem: simple
+    build-commands:
+      - install -Dm644 NotoSansCJK-Regular.ttc
+          ${FLATPAK_DEST}/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc
+      - install -Dm644 LICENSE ${FLATPAK_DEST}/share/licenses/noto-cjk/LICENSE
+    sources:
+      - type: file
+        url: https://raw.githubusercontent.com/googlefonts/noto-cjk/main/Sans/OTC/NotoSansCJK-Regular.ttc
+        sha256: b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a
+        dest-filename: NotoSansCJK-Regular.ttc
+      - type: file
+        url: https://raw.githubusercontent.com/googlefonts/noto-cjk/main/Sans/LICENSE
+        sha256: 6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2
+        dest-filename: LICENSE
+
+  # ---- Android platform-tools（adb）----
+  # 固定到有版本号的 URL（r37.0.3），构建时用 SDK 的 python zipfile 解压，不依赖 unzip。
+  # wrapper 设置 ADB=/app/bin/adb 与 PATH。adb 只需 libc，运行时可直接执行。
+  - name: android-platform-tools
+    buildsystem: simple
+    build-commands:
+      - python3 -m zipfile -e platform-tools.zip .
+      - install -Dm755 platform-tools/adb ${FLATPAK_DEST}/bin/adb
+      - install -Dm644 platform-tools/NOTICE.txt
+          ${FLATPAK_DEST}/share/licenses/android-platform-tools/NOTICE.txt
+      - install -Dm644 platform-tools/source.properties
+          ${FLATPAK_DEST}/share/android-platform-tools/source.properties
+    sources:
+      - type: file
+        url: https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip
+        sha256: 214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1
+        dest-filename: platform-tools.zip
+
+  # ---- ControlPhone 本体 ----
+  # 注意：源目录使用本仓库根目录（manifest 上一级）。skip 掉 .git、虚拟环境、
+  # 测试、缓存和构建产物，避免把宿主机上的大目录复制进 flatpak-builder 构建树。
+  # scrcpy-server 单独从官方 release 下载并校验 SHA-256。
+  - name: controlphone
+    buildsystem: simple
+    build-commands:
+      - |
+        set -eu
+        R=${FLATPAK_DEST}/controlphone
+        install -d "$R/linux" "$R/public/js" "$R/native/recovery" \
+                   "$R/native/keyboard" "$R/vendor/scrcpy-linux-x86_64-v5.0"
+        cp -a linux/controlphone "$R/linux/controlphone"
+        find "$R" -type d -name __pycache__ -prune -exec rm -rf {} +
+        rm -f "$R/linux/controlphone/scrcpy-server"
+        cp -a public/js/lang "$R/public/js/lang"
+        install -m 644 native/recovery/cprec-arm64 "$R/native/recovery/cprec-arm64"
+        install -m 644 native/recovery/cprec-arm "$R/native/recovery/cprec-arm"
+        install -m 644 native/keyboard/ControlPhoneKeyboard.apk \
+          "$R/native/keyboard/ControlPhoneKeyboard.apk"
+        install -m 644 scrcpy-server "$R/vendor/scrcpy-linux-x86_64-v5.0/scrcpy-server"
+
+        install -Dm755 flatpak/controlphone-wrapper \
+          ${FLATPAK_DEST}/bin/controlphone-wrapper
+        install -Dm644 flatpak/io.github.jcleng.ControlPhone.desktop \
+          ${FLATPAK_DEST}/share/applications/io.github.jcleng.ControlPhone.desktop
+        install -Dm644 flatpak/io.github.jcleng.ControlPhone.metainfo.xml \
+          ${FLATPAK_DEST}/share/metainfo/io.github.jcleng.ControlPhone.metainfo.xml
+        install -Dm644 flatpak/icons/io.github.jcleng.ControlPhone.png \
+          ${FLATPAK_DEST}/share/icons/hicolor/512x512/apps/io.github.jcleng.ControlPhone.png
+        install -Dm644 flatpak/icons/io.github.jcleng.ControlPhone.svg \
+          ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/io.github.jcleng.ControlPhone.svg
+        install -Dm644 LICENSE \
+          ${FLATPAK_DEST}/share/licenses/io.github.jcleng.ControlPhone/LICENSE
+
+        # 自检：程序按 REPO_ROOT=/app/controlphone 查找这些资源
+        test -f "$R/linux/controlphone/__main__.py"
+        test -f "$R/public/js/lang/en.js"
+        test -f "$R/public/js/lang/zh-CN.js"
+        test -f "$R/native/recovery/cprec-arm64"
+        test -f "$R/native/recovery/cprec-arm"
+        test -f "$R/native/keyboard/ControlPhoneKeyboard.apk"
+        test -f "$R/vendor/scrcpy-linux-x86_64-v5.0/scrcpy-server"
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .git
+          - .vscode
+          - .codenomad
+          - .flatpak-builder
+          - build-dir
+          - data
+          - docs
+          - node_modules
+          - vendor
+          - server
+          - tools
+          - package.json
+          - package-lock.json
+          - ControlPhone.bat
+          - native/ControlPhone
+          - native/CoreTest
+          - native/keyboard/build
+          - linux/.venv
+          - linux/.pytest_cache
+          - linux/tests
+          - linux/controlphone/__pycache__
+          - linux/controlphone/ui/__pycache__
+          - linux/controlphone/scrcpy-server
+          - flatpak/build-dir
+          - flatpak/.flatpak-builder
+      - type: file
+        url: https://github.com/Genymobile/scrcpy/releases/download/v5.0/scrcpy-server-v5.0
+        sha256: 26cbc9ad0aced6c2282455bef4fb43462605c1f8758c74b4ab1dbf818c229daa
+        dest-filename: scrcpy-server
