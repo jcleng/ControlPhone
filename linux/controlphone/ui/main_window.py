@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -592,6 +593,9 @@ class MainWindow(QWidget, DialogsMixin):
         self._tick_timer.start()
         self._frame_timer.start()
         if not self._fake_mode:
+            if not getattr(self, "_manager_started", False):
+                self._manager_started = True
+                self.manager.start()
             if not hasattr(self, "_other_adb_timer"):
                 self._other_adb_timer = QTimer(self)
                 self._other_adb_timer.setInterval(20000)

@@ -100,7 +100,8 @@ class H264Decoder:
             if frames:
                 frame = frames[-1]
                 try:
-                    arr = frame.to_ndarray(format="bgra")
+                    # PyAV returns a strided view; QImage needs contiguous rows
+                    arr = np.ascontiguousarray(frame.to_ndarray(format="bgra"))
                 except Exception as e:  # noqa: BLE001
                     self.error = str(e)
                     return

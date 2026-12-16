@@ -26,3 +26,5 @@ desktop.ini
 __pycache__/
 *.pyc
 .pytest_cache/
+# scrcpy-server tải về (dùng chung vendor/ hoặc tệp cục bộ)
+linux/controlphone/scrcpy-server
