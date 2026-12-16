@@ -46,21 +46,31 @@ flatpak remote-add --if-not-exists --user flathub https://flathub.org/repo/flath
 # 2. 安装 runtime 与 SDK（25.08）
 flatpak install --user flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
 
-# 3. 在 ControlPhone 仓库根目录执行；构建目录放仓库外，避免被 dir source 再复制进去。
-#    注意：--state-dir 默认是当前目录下的 .flatpak-builder；flatpak-builder 要求
-#    state-dir、build-dir、--repo 在同一文件系统，否则会报
-#    "The state dir ... is not on the same filesystem as the target dir"。
-#    所以把三者都放到 /tmp 下（或者把 state-dir 指到仓库所在文件系统）。
+# 3. 在 ControlPhone 仓库根目录执行。
+#    两个常见环境问题：
+#    a) --state-dir 默认是当前目录下的 .flatpak-builder；flatpak-builder 要求
+#       state-dir、build-dir、--repo 在同一文件系统，否则报
+#       "The state dir ... is not on the same filesystem as the target dir"。
+#       → 把三者都放 /tmp 下（下面命令已处理）。
+#    b) 某些环境（如 NixOS 或 fuse 受限环境）下 fusermount3 无法挂载 rofiles-fuse，
+#       报 "failed to access mountpoint ... Permission denied" / "Failure spawning
+#       rofiles-fuse" → 加 --disable-rofiles-fuse 跳过 rofiles-fuse（不影响打包结果）。
 flatpak-builder --force-clean --user --install-deps-from=flathub \
+  --disable-rofiles-fuse \
   --state-dir=/tmp/controlphone-state \
   --repo=/tmp/controlphone-repo /tmp/controlphone-build \
   flatpak/io.github.jcleng.ControlPhone.yaml
 
-# 4. 本地安装并运行（同样带 --state-dir，否则默认 .flatpak-builder 又在仓库里）
+# 4. 本地安装并运行（同样带 --state-dir 与 --disable-rofiles-fuse）
 flatpak-builder --user --install --force-clean \
+  --disable-rofiles-fuse \
   --state-dir=/tmp/controlphone-state /tmp/controlphone-build \
   flatpak/io.github.jcleng.ControlPhone.yaml
 flatpak run io.github.jcleng.ControlPhone
+
+# 也可以在仓库内直接构建（build-dir / .flatpak-builder 已在 manifest 的 skip 里）：
+# flatpak-builder --user --install --force-clean --disable-rofiles-fuse \
+#   build-dir flatpak/io.github.jcleng.ControlPhone.yaml
 
 # 可选：打成单文件包分发
 flatpak build-bundle /tmp/controlphone-repo /tmp/ControlPhone.flatpak \
