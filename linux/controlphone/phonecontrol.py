@@ -7,10 +7,15 @@ from typing import Iterable
 
 from . import protocol as P
 from .devices import PhoneDevice
+from .recovery import KEY_BACK, KEY_HOME, KEY_POWER, KEY_VOLUME_DOWN, KEY_VOLUME_UP
 
 
 def act(devices: Iterable[PhoneDevice], name: str) -> None:
     for d in devices:
+        rec = getattr(d, "recovery", None)
+        if rec is not None:
+            act_recovery(rec, name)
+            continue
         s = d.control_session
         if not s:
             continue
@@ -64,3 +69,19 @@ def _unlock(s) -> None:
         time.sleep(0.016)
         y = 0.85 - 0.55 * i / 8
         s.touch(P.ACTION_UP if i == 8 else P.ACTION_MOVE, 0.5, y)
+
+
+def act_recovery(r, name: str) -> None:
+    """Recovery (TWRP...) only has navigation keys, power/volume and the unlock swipe."""
+    if name == "home":
+        r.key_press(KEY_HOME)
+    elif name == "back":
+        r.key_press(KEY_BACK)
+    elif name in ("power", "wake", "sleep"):
+        r.key_press(KEY_POWER)
+    elif name == "volup":
+        r.key_press(KEY_VOLUME_UP)
+    elif name == "voldown":
+        r.key_press(KEY_VOLUME_DOWN)
+    elif name == "unlock":
+        threading.Thread(target=lambda: r.swipe(0.10, 0.865, 0.93, 0.865), daemon=True).start()

@@ -252,3 +252,200 @@ def test_build_args_no_video():
     assert "video=false" in args and "send_device_meta=false" in args
     assert enc is None
     assert not any(a.startswith("max_size=") for a in args)
+
+
+# ---------------- recovery RLE ----------------
+def test_recovery_decode_rle():
+    from controlphone.recovery import decode_rle
+
+    # 2x2 image: 3 red + 1 blue, BGRA RLE runs (n, b, g, r)
+    rle = bytes([3, 0, 0, 255, 1, 255, 0, 0])
+    arr = decode_rle(rle, len(rle), 2, 2)
+    assert arr is not None and arr.shape == (2, 2, 4)
+    flat = arr.reshape(4, 4)
+    assert tuple(flat[0]) == (0, 0, 255, 255)  # B,G,R,A = blue
+    assert tuple(flat[1]) == (0, 0, 255, 255)
+    assert tuple(flat[2]) == (0, 0, 255, 255)
+    assert tuple(flat[3]) == (255, 0, 0, 255)  # red
+    assert decode_rle(bytes([2, 0, 0, 255]), 4, 2, 2) is None  # wrong total
+    assert decode_rle(b"", 0, 2, 2) is None
+    assert decode_rle(bytes([0, 1, 2, 3] * 4), 16, 2, 2) is None  # zero count
+
+
+# ---------------- autoboot ----------------
+def test_autoboot_applies_and_constants():
+    from controlphone import autoboot
+
+    assert autoboot.applies(True, 24)
+    assert autoboot.applies(True, 33)
+    assert not autoboot.applies(False, 33)
+    assert not autoboot.applies(True, 23)
+    assert "on charger" in autoboot.RC and "sys.powerctl reboot" in autoboot.RC
+    assert len(autoboot.RC.encode("utf-8")) == 264  # exact size expected by the C# build
+    assert "n9autoboot.rc" in autoboot.SCRIPT and "system_file" in autoboot.SCRIPT
+
+
+def test_autoboot_ensure_runs_shell(monkeypatch, tmp_path):
+    from controlphone import adb, autoboot
+    from controlphone.store import Store
+
+    st = Store(tmp_path / "data")
+    calls = []
+
+    def fake_shell(addr, cmd, timeout=15.0):
+        calls.append((addr, cmd))
+        return "noise\nOK: da cai /system/etc/init/n9autoboot.rc\n"
+
+    monkeypatch.setattr(adb, "shell", fake_shell)
+    ok, msg = autoboot.ensure("DEV1", "ADDR1", st)
+    assert ok and msg.startswith("OK: da cai")
+    assert autoboot.done("DEV1")
+    assert len(calls) == 1
+    assert "n9autoboot.rc" in calls[0][1] and "install-autoboot.sh" in calls[0][1]
+    # second call short-circuits (already done)
+    ok2, _ = autoboot.ensure("DEV1", "ADDR1", st)
+    assert ok2 and len(calls) == 1
+
+
+def test_autoboot_ensure_failure_logs(monkeypatch, tmp_path):
+    from controlphone import adb, autoboot
+    from controlphone.store import Store
+
+    st = Store(tmp_path / "data")
+    monkeypatch.setattr(adb, "shell", lambda addr, cmd, timeout=15.0: "FAIL: remount /\n")
+    ok, msg = autoboot.ensure("DEV2", "ADDR2", st)
+    assert not ok and msg == "FAIL: remount /"
+    assert not autoboot.done("DEV2")
+    log = st.data_dir / "logs" / "autoboot.log"
+    assert log.is_file() and "DEV2" in log.read_text(encoding="utf-8")
+
+
+# ---------------- PC keyboard ----------------
+def test_pckeyboard_enable_disable(monkeypatch, tmp_path):
+    from controlphone import adb, pckeyboard
+
+    state = {"ime": "com.android.inputmethod.latin/.LatinIME", "enabled": ["com.android.inputmethod.latin/.LatinIME"], "installed": True}
+    apk = tmp_path / "kbd.apk"
+    apk.write_bytes(b"apk")
+    monkeypatch.setenv("CP_KEYBOARD_APK", str(apk))
+
+    def fake_shell(addr, cmd, timeout=15.0):
+        if cmd.startswith("settings get secure default_input_method"):
+            return state["ime"]
+        if cmd.startswith("pm path"):
+            return "/data/app/.../base.apk" if state["installed"] else ""
+        if cmd.startswith("ime enable "):
+            name = cmd.split()[2]
+            if state["installed"] and name not in state["enabled"]:
+                state["enabled"].append(name)
+            return "Unknown input method" if not state["installed"] else ""
+        if cmd.startswith("ime set "):
+            state["ime"] = cmd.split()[2]
+            return ""
+        if cmd.startswith("ime disable "):
+            return ""
+        if cmd.strip() == "ime list -s":
+            return "\n".join(state["enabled"])
+        return ""
+
+    monkeypatch.setattr(adb, "shell", fake_shell)
+    monkeypatch.setattr(adb, "run", lambda args, timeout=60: (0, "Success\n"))
+    ok, msg, prev = pckeyboard.enable("A")
+    assert ok and prev == "com.android.inputmethod.latin/.LatinIME"
+    assert pckeyboard.current_ime("A") == pckeyboard.IME
+    ok2, msg2 = pckeyboard.disable("A", prev)
+    assert ok2 and state["ime"] == prev
+
+
+def test_pckeyboard_missing_apk(monkeypatch):
+    from controlphone import adb, pckeyboard
+
+    monkeypatch.setattr(pckeyboard, "apk_path", lambda: None)
+    state = {"ime": "latin"}
+    monkeypatch.setattr(adb, "shell", lambda addr, cmd, timeout=15.0: "latin" if "default_input_method" in cmd else "")
+    ok, msg, prev = pckeyboard.enable("A")
+    assert not ok and "ControlPhoneKeyboard.apk" in msg
+
+
+# ---------------- data import ----------------
+def test_dataimport_find_and_import(tmp_path):
+    import time
+
+    from controlphone import dataimport
+
+    old = tmp_path / "ControlPhone-v2.0.9" / "data"
+    old.mkdir(parents=True)
+    cfg = old / "config.json"
+    cfg.write_text(json.dumps({"devices": {"SER1": {"label": "A", "num": 5}}, "settings": {"thumbFps": 10}}), encoding="utf-8")
+    (old / "native-ui.json").write_text('{"theme":"light"}', encoding="utf-8")
+    cur = tmp_path / "ControlPhone-v2.2.5" / "data"
+    cur.mkdir(parents=True)
+    dataimport.set_store_dir(cur)
+    cands = dataimport.find_previous(own_data_dir=cur, exe_dir=tmp_path / "ControlPhone-v2.2.5", user_folders=False)
+    assert any(Path(c.dir) == old.resolve() for c in cands)
+    assert next(c for c in cands if Path(c.dir) == old.resolve()).phones == 1
+    # existing file gets backed up
+    (cur / "config.json").write_text('{"devices": {"NEW": {}}}', encoding="utf-8")
+    dataimport.import_data(old, cur)
+    assert "SER1" in (cur / "config.json").read_text(encoding="utf-8")
+    assert list(cur.glob("config.json.before-import-*"))
+    assert (cur / "native-ui.json").read_text(encoding="utf-8") == '{"theme":"light"}'
+
+
+# ---------------- OTG/LAN helpers ----------------
+def test_pick_lan_targets_prefers_configured_order():
+    from controlphone.devices import DeviceManager
+
+    open_ports = [("192.168.1.20", 5555), ("192.168.1.20", 15555), ("192.168.1.21", 15555)]
+    assert DeviceManager.pick_lan_targets(open_ports, [5555, 15555]) == ["192.168.1.20:5555", "192.168.1.21:15555"]
+    assert DeviceManager.pick_lan_targets(open_ports, [15555, 5555]) == ["192.168.1.20:15555", "192.168.1.21:15555"]
+
+
+def test_single_target_matching():
+    from controlphone.devices import DeviceManager
+
+    f = DeviceManager._is_single_target
+    assert f(None, "ANY")
+    assert f("192.168.1.20:5555", "192.168.1.20:5555")
+    assert f("SER@t1", "SER@t2")
+    assert not f("SER1", "SER2")
+    assert not f("192.168.1.20:5555", "192.168.1.21:5555")
+
+
+# ---------------- other adb servers (pure parsing helper via monkeypatched host_query) ----------------
+def test_other_servers_shape(monkeypatch):
+    from controlphone import adb
+
+    # no other adb processes in the test environment; ensure a list is returned and host_query errors are handled
+    res = adb.find_other_servers()
+    assert isinstance(res, list)
+    assert isinstance(adb.kill_server_on_port(adb.ADB_PORT), bool)
+
+
+# ---------------- mode/UI getters ----------------
+def test_phone_device_overlay_properties(tmp_path):
+    from controlphone.devices import PhoneDevice
+
+    d = PhoneDevice("X")
+    d.status = "online"
+    d.has_frame = True
+    assert d.overlay_kind == "" and d.overlay_title == ""
+    d.pending = True
+    d.status = "unauthorized"
+    d.error = "tap allow"
+    assert d.overlay_kind == "err" and d.overlay_title == "unauthorized"
+    p = PhoneDevice("Y")
+    p.status = "online"
+    p.has_frame = False
+    assert p.overlay_kind == "spin"
+    class _R:
+        output = "OUT"
+        hq_output = "HQ"
+
+    p.recovery = _R()
+    assert p.in_recovery and p.frames == "OUT" and p.hq_frames == "HQ"
+    p.recovery = None
+    p.status = "offline"
+    assert p.overlay_kind == "err" and p.overlay_title == "Mất kết nối"
+    p.auto_boot_target = True
+    assert "autoboot" in p.overlay_sub

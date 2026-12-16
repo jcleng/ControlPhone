@@ -54,6 +54,54 @@ def _fake_frame(w=360, h=720, color=(40, 90, 160)):
     return arr
 
 
+class _FakeRecovery:
+    def __init__(self):
+        from .decoder import FrameBuffer
+        import numpy as np
+        self.output = FrameBuffer()
+        self.hq_output = FrameBuffer()
+        self.screen_w = 720
+        self.screen_h = 1600
+        self.touch_mode = 1
+        self.has_keys = True
+        self.name = "TWRP 3.7.0_9-0"
+        self.device = "star2qlte"
+        self.running = True
+        self.closed = False
+        self.frames = 1
+        self.on_ended = None
+        self.on_info_changed = None
+        self.sent = []
+        self.addr = "RECOVERY01"
+        arr = np.zeros((1600, 720, 4), dtype=np.uint8)
+        arr[:, :, 0] = 30
+        arr[:, :, 1] = 50
+        arr[:, :, 2] = 70
+        arr[:, :, 3] = 255
+        arr[200:300, 100:620, :3] = (200, 220, 240)
+        arr[1300:1500, 100:620, :3] = (80, 160, 120)
+        self.output.publish(arr)
+        self.hq_output.publish(arr)
+
+    def touch(self, action, x, y):
+        self.sent.append(("touch", action, round(x, 2), round(y, 2)))
+        return True
+
+    def key(self, code, down):
+        self.sent.append(("key", code, down))
+        return True
+
+    def key_press(self, code):
+        self.key(code, True)
+        self.key(code, False)
+
+    def swipe(self, *a, **k):
+        self.sent.append(("swipe", a))
+
+    def close(self, reason="dừng"):
+        self.closed = True
+
+
 def make_fake_actions(manager):
     fa = _FakeActions()
 
@@ -92,6 +140,26 @@ def make_fake_actions(manager):
     return _A()
 
 
+def add_fake_recovery(m: DeviceManager) -> PhoneDevice:
+    store = m.store
+    rec = PhoneDevice("RECOVERY01")
+    rec.model = "TWRP 3.7.0_9-0 · star2qlte"
+    rec.android = ""
+    rec.active_addr = "RECOVERY01"
+    rec.transports = {"RECOVERY01": "usb"}
+    rec.status = "online"
+    rec.recovery = _FakeRecovery()
+    rec.has_frame = True
+    rec.video_w, rec.video_h = 720, 1600
+    m._add(rec)
+    rec._meta = store.meta("RECOVERY01")
+    rec._meta["num"] = 7
+    m.recovery_addrs["RECOVERY01"] = "RECOVERY01"
+    m.serial_to_id["RECOVERY01"] = "RECOVERY01"
+    m.serial_states["RECOVERY01"] = "device"
+    return rec
+
+
 def create_fake_manager(store) -> DeviceManager:
     """Pre-populates devices + decoders so the whole UI can be rendered without adb."""
     class _FakeBridge:
@@ -111,6 +179,8 @@ def create_fake_manager(store) -> DeviceManager:
     def _acquire_hq(d):
         d.hq_refs += 1
         m.changed()
+        if d.hq_decoder is not None:
+            d.hq_decoder.output.mark_dirty()
 
     def _release_hq(d):
         d.hq_refs = max(0, d.hq_refs - 1)
@@ -118,6 +188,8 @@ def create_fake_manager(store) -> DeviceManager:
 
     m.acquire_hq = _acquire_hq
     m.release_hq = _release_hq
+    m.set_solo = m.set_solo
+    m.set_paused = m.set_paused
     for i in range(1, 7):
         hw = f"FAKE{i:04d}"
         d = PhoneDevice(hw)

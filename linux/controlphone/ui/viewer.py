@@ -23,8 +23,14 @@ class ViewerScreen(QWidget):
         self._image: QImage | None = None
         self._img_size = (0, 0)
         self.showing_overlay = True
+        self._overlay_text = T("Đang mở luồng nét…")
         self.callbacks: dict[str, Callable] = {}
         self.setCursor(Qt.PointingHandCursor)
+
+    def set_overlay_text(self, text: str) -> None:
+        self._overlay_text = text
+        self.showing_overlay = True
+        self.update()
 
     def set_frame(self, arr) -> bool:
         h, w = arr.shape[:2]
@@ -74,7 +80,7 @@ class ViewerScreen(QWidget):
             if self.showing_overlay:
                 p.fillRect(0, 0, W, H, QColor(0, 0, 0, 150))
                 p.setPen(QColor("#CCD0DD"))
-                p.drawText(QRect(12, 0, W - 24, H), Qt.AlignCenter | Qt.TextWordWrap, T("Đang mở luồng nét…"))
+                p.drawText(QRect(12, 0, W - 24, H), Qt.AlignCenter | Qt.TextWordWrap, self._overlay_text)
         finally:
             p.end()
 
@@ -113,7 +119,8 @@ class ViewerPane(QFrame):
         hl = QHBoxLayout(self.head)
         hl.setContentsMargins(6, 5, 6, 5)
         hl.setSpacing(4)
-        hl.addWidget(icon_btn("left", "Máy trước", click=lambda: self.step(-1)))
+        self.v_prev = icon_btn("left", "Máy trước", click=lambda: self.step(-1))
+        hl.addWidget(self.v_prev)
         self.title = QLabel("—")
         self.title.setStyleSheet("font-weight: 700;")
         self.sub = label("", "muted")
@@ -126,8 +133,11 @@ class ViewerPane(QFrame):
         self.sync_hint.setStyleSheet("background: #26FF9F1C; color: #FF9F1C; border-radius: 9px; padding: 2px 8px;")
         self.sync_hint.hide()
         hl.addWidget(self.sync_hint)
-        hl.addWidget(icon_btn("right", "Máy sau", click=lambda: self.step(1)))
-        hl.addWidget(icon_btn("x", "Đóng (Esc)", click=self.main.close_viewer))
+        self.v_next = icon_btn("right", "Máy sau", click=lambda: self.step(1))
+        hl.addWidget(self.v_next)
+        self.v_close = icon_btn("x", "Đóng (Esc)", click=self.main.close_viewer)
+        hl.addWidget(self.v_close)
+        self._nav_widgets = [self.v_prev, self.v_next, self.v_close]
         root.addWidget(self.head)
         from .widgets import sep_v
         line = QFrame()
@@ -231,6 +241,8 @@ class ViewerPane(QFrame):
             return
         v = max(-16.0, min(16.0, e.angleDelta().y() / 120.0))
         for x in self.main.targets_for(d):
+            if x.in_recovery:
+                continue
             s = x.control_session
             if s:
                 s.scroll(pxy[0], pxy[1], 0, v)
@@ -249,13 +261,17 @@ class ViewerPane(QFrame):
                 old.active = False
         self.device_id = device_id
         self.screen.clear_image()
+        self.screen.set_overlay_text(T("Đang mở luồng nét…"))
         self.main.manager.acquire_hq(d)
         if d.hq_frames is not None:
             d.hq_frames.mark_dirty()
         d.active = True
         self.show()
+        single = self.main.single is not None
+        for w in self._nav_widgets:
+            w.setVisible(not single)
         self.update_head()
-        self.set_focus_mode(bool(self.main.store.settings.get("focusViewer", True)))
+        self.set_focus_mode(bool(self.main.store.settings.get("focusViewer", True)) or single)
         self.layout_viewer()
         self.screen.setFocus()
         self.main.notify_viewer_changed()
@@ -284,14 +300,24 @@ class ViewerPane(QFrame):
         d = self.main.manager.get(self.device_id) if self.device_id else None
         if not d:
             return
-        self.title.setText(f"#{d.num:02d} {d.display_name}")
-        parts = [d.model, f"Android {d.android}", (d.transport or "—").upper()]
-        if d.battery is not None:
-            parts.append(f"{d.battery}%")
-        self.sub.setText(" · ".join(p for p in parts if p))
+        if self.main.single is not None:
+            # single mode: show connection status until the phone comes online
+            self.title.setText(T("Đang kết nối…") if not d.is_online else f"#{d.num:02d} {d.display_name}")
+            self.sub.setText(self.main.single or "")
+        else:
+            self.title.setText(f"#{d.num:02d} {d.display_name}")
+            parts = [d.model]
+            if not d.in_recovery:
+                parts.append(f"Android {d.android}")
+            parts.append((d.transport or "—").upper())
+            if d.battery is not None:
+                parts.append(f"{d.battery}%")
+            self.sub.setText(" · ".join(p for p in parts if p))
         n = len(self.main.targets_for(d))
-        self.sync_hint.setVisible(n > 1)
-        self.sync_hint.setText(T("Đồng bộ {0} máy", n))
+        show_sync = n > 1 and self.main.single is None
+        self.sync_hint.setVisible(show_sync)
+        if show_sync:
+            self.sync_hint.setText(T("Đồng bộ {0} máy", n))
 
     def layout_viewer(self) -> None:
         if self.device_id is None or not self.isVisible():
@@ -321,6 +347,11 @@ class ViewerPane(QFrame):
         fb = d.hq_frames
         if fb is None:
             return
+        if d.in_recovery:
+            n = d.recovery.frames
+            if getattr(self.screen, "_rec_frames", None) == n:
+                return
+            self.screen._rec_frames = n
         item = fb.take()
         if item is None:
             return

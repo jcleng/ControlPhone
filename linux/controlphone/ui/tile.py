@@ -100,6 +100,10 @@ class PhoneTile(QWidget):
         fb = d.frames if d else None
         if fb is None or not d.live or not d.visible:
             return False
+        if d.in_recovery:
+            if d.recovery.frames == self._last_frame_count:
+                return False
+            self._last_frame_count = d.recovery.frames
         item = fb.take()
         if item is None:
             return False
@@ -159,6 +163,7 @@ class PhoneTile(QWidget):
         text = QColor(theme.color("Text"))
         muted = QColor(theme.color("Muted"))
         accent = QColor(theme.color("Accent"))
+        warn = QColor(theme.color("Warn"))
         sel_color = QColor(theme.color("SelBrush")) if d.selected else None
 
         w, h = self.width(), self.height()
@@ -188,8 +193,33 @@ class PhoneTile(QWidget):
         p.setFont(f2)
         p.setPen(text)
         fm = p.fontMetrics()
-        name = fm.elidedText(name, Qt.ElideRight, max(10, w - (MARGIN + 2 + 30) - batt_w - 12))
-        p.drawText(QRect(MARGIN + 34, hy, w - (MARGIN + 34) - batt_w - 6, 18), Qt.AlignLeft | Qt.AlignVCenter, name)
+        # right side badges: phone keyboard off (PC input only), USB, WiFi, root
+        badges: list[tuple[str, str, bool]] = []
+        if d.pc_keyboard_on:
+            badges.append(("⌨", accent.name(), True))
+        if d.has_usb:
+            badges.append(("⊞", (text if d.transport == "usb" else muted).name(), d.transport == "usb"))
+        if d.has_wifi:
+            badges.append(("≋", (accent if d.transport == "wifi" else muted).name(), d.transport == "wifi"))
+        if d.root:
+            badges.append(("R", warn.name(), True))
+        bx = w - MARGIN - batt_w - 4
+        fb = QFont(self.font())
+        fb.setPointSizeF(max(8.0, fb.pointSizeF() - 1.0))
+        p.setFont(fb)
+        for ch, col, strong in reversed(badges):
+            bw = 14
+            bx -= bw
+            p.setPen(QColor(col))
+            if not strong:
+                p.setOpacity(0.55)
+            p.drawText(QRect(bx, hy, bw, 18), Qt.AlignCenter, ch)
+            p.setOpacity(1.0)
+        badges_w = len(badges) * 14
+        p.setFont(f2)
+        fm = p.fontMetrics()
+        name = fm.elidedText(name, Qt.ElideRight, max(10, w - (MARGIN + 2 + 30) - batt_w - badges_w - 12))
+        p.drawText(QRect(MARGIN + 34, hy, w - (MARGIN + 34) - batt_w - badges_w - 6, 18), Qt.AlignLeft | Qt.AlignVCenter, name)
         if batt:
             bcol = accent if d.charging else (QColor(theme.color("Bad")) if d.battery is not None and d.battery <= 20 else muted)
             p.setPen(bcol)
@@ -261,26 +291,34 @@ class PhoneTile(QWidget):
                 p.drawText(QRect(sr.x() + 8, y, sr.width() - 16, 16), Qt.AlignHCenter | Qt.AlignVCenter, ln)
                 y += 16
             return
-        title = ""
-        if d.pending:
-            title = d.error or d.status
-        elif d.status == "offline":
-            title = T("Mất kết nối")
-        elif d.status == "connecting" and d.start_fails >= 3:
-            title = T("Không khởi động được scrcpy trên máy này (Android {0})", d.android)
-        elif d.error and not d.is_online:
-            title = T(d.error)
+        title = d.overlay_title or ""
+        title = T(title, d.android) if title else ""
+        sub = d.overlay_sub or ""
+        sub = T(sub) if sub else ""
+        if kind == "spin" and not title:
+            title = T("Đang kết nối…")
         col = QColor("#CCD0DD")
         if kind == "err":
             col = bad if d.pending else warn
         p.setPen(col)
         p.setFont(self.font())
         fm = p.fontMetrics()
-        lines = self._wrap(fm, title, sr.width() - 16, 6)
-        y = sr.center().y() - len(lines) * 8
+        lines = self._wrap(fm, title, sr.width() - 16, 8)
+        sub_lines = self._wrap(fm, sub, sr.width() - 16, 5) if sub else []
+        total = len(lines) * 16 + (8 + len(sub_lines) * 14 if sub_lines else 0)
+        y = sr.center().y() - total // 2
         for ln in lines:
             p.drawText(QRect(sr.x() + 8, y, sr.width() - 16, 16), Qt.AlignHCenter | Qt.AlignVCenter, ln)
             y += 16
+        if sub_lines:
+            y += 6
+            f3 = QFont(self.font())
+            f3.setPointSizeF(max(7.5, f3.pointSizeF() - 1.0))
+            p.setFont(f3)
+            p.setPen(QColor("#AAB0C0"))
+            for ln in sub_lines:
+                p.drawText(QRect(sr.x() + 8, y, sr.width() - 16, 14), Qt.AlignHCenter | Qt.AlignVCenter, ln)
+                y += 14
 
     @staticmethod
     def _wrap(fm, text: str, width: int, max_lines: int) -> list[str]:

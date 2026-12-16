@@ -299,3 +299,80 @@ class _FakeKeyEvent:
 
     def isAutoRepeat(self):
         return False
+
+
+def test_recovery_device_tile_and_menu(app, win):
+    from controlphone.fakedevices import add_fake_recovery
+
+    rec = add_fake_recovery(win.manager)
+    win.render_all()
+    pump(app)
+    assert rec.in_recovery
+    assert rec.id in win.visible_ids
+    # recovery frame is shown through the tile (new frame published -> counter increments)
+    rec.recovery.frames += 1
+    rec.recovery.output.mark_dirty()
+    rec.recovery.hq_output.mark_dirty()
+    win.manager.set_visible(rec, True)
+    tile = win.tiles[rec.id]
+    assert tile.update_frame()
+    assert tile._image is not None
+    # recovery named actions go through the recovery session
+    rec.recovery.sent.clear()
+    from controlphone import phonecontrol
+
+    phonecontrol.act([rec], "home")
+    phonecontrol.act([rec], "back")
+    phonecontrol.act([rec], "volup")
+    assert any(x[0] == "key" for x in rec.recovery.sent)
+    # zooming recovery acquires hq refs and doesn't call control_session
+    win.open_viewer(rec.id)
+    pump(app)
+    assert win.viewer.device_id == rec.id
+    assert rec.hq_refs == 1
+    win.close_viewer()
+    pump(app)
+    assert win.viewer.device_id is None
+    # touch goes to recovery.touch
+    rec.recovery.sent.clear()
+    win.start_touch([rec], None, None, (0.4, 0.5), viewer=False)
+    win.end_touch((0.4, 0.5), viewer=False)
+    acts = [x[1] for x in rec.recovery.sent if x[0] == "touch"]
+    assert 0 in acts and 2 in acts
+
+
+def test_pc_keyboard_badge_and_single_mode(app, tmp_path):
+    from controlphone.store import Store
+    from controlphone.fakedevices import create_fake_manager, make_fake_actions
+
+    store = Store(tmp_path / "data2")
+    mgr = create_fake_manager(store)
+    meta = store.meta("FAKE0001")
+    meta["pcKeyboard"] = True
+    w = MainWindow(store=store, manager=mgr, actions=make_fake_actions(mgr), single="FAKE0001")
+    w.show()
+    pump(app, 120)
+    assert w.btn_single_mode.isHidden()
+    assert not w.btn_all_mode.isHidden()
+    assert w.btn_sidebar.isHidden() or not w.sidebar.isVisible()
+    # single mode opens the viewer once the device is available
+    assert w.viewer.device_id == "FAKE0001"
+    assert w.viewer.isVisible()
+    assert not w.main_col.isVisible()
+    w.close()
+    pump(app, 60)
+
+
+def test_mode_window_choice_page(app):
+    from PySide6.QtWidgets import QPushButton
+
+    from controlphone.mode_window import ModeWindow
+
+    mw = ModeWindow(start_with_list=False)
+    mw.show()
+    pump(app, 80)
+    cards = mw.findChildren(QPushButton)
+    assert len(cards) == 2
+    cards[0].click()  # all phones
+    pump(app, 60)
+    assert mw.chosen and mw.single_addr is None

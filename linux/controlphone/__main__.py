@@ -136,13 +136,48 @@ def run_selftest(win: MainWindow, out_dir: str) -> None:
     settle(150)
 
 
+def _offer_previous_data(store: Store, app) -> None:
+    """First run in a fresh folder: offer data from an older ControlPhone folder found nearby."""
+    if store.config_path.exists() or os.environ.get("CP_DATA_DIR"):
+        return
+    try:
+        from .dataimport import find_previous, import_data
+        from PySide6.QtWidgets import QMessageBox
+
+        for c in find_previous(own_data_dir=store.data_dir)[:3]:
+            import time as _t
+
+            when = _t.strftime("%d/%m/%Y %H:%M", _t.localtime(c.modified))
+            msg = (
+                f"Tìm thấy dữ liệu của ControlPhone bản cũ:\n{c.dir}\n{c.phones} máy · sửa lần cuối {when}\n\n"
+                "Dùng dữ liệu này cho bản mới (giữ số thứ tự, tên, nhóm, cài đặt)?\n\n"
+                "Found data from an older ControlPhone (above). Use it for this version (keeps phone numbers, names, groups, settings)?"
+            )
+            box = QMessageBox()
+            box.setWindowTitle("ControlPhone")
+            box.setIcon(QMessageBox.Question)
+            box.setText(msg)
+            yes = box.addButton(QMessageBox.Yes)
+            box.addButton(QMessageBox.No)
+            box.exec()
+            if box.clickedButton() is yes:
+                import_data(c.dir, store.data_dir)
+                store.load()
+                return
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="controlphone", description="ControlPhone for Linux")
     parser.add_argument("--single", metavar="ADDR", help="only connect/control one phone")
+    parser.add_argument("--mode", help="start-up mode: all phones, pick one, single <addr>, ask")
+    parser.add_argument("rest", nargs="*", help=argparse.SUPPRESS)
     parser.add_argument("--lang", help="UI language: vi, en, zh-CN, zh-TW, de, fr")
     parser.add_argument("--data-dir", help="data directory (default: <repo>/data or $CP_DATA_DIR)")
     parser.add_argument("--scrcpy-server", help="path to scrcpy-server jar")
     parser.add_argument("--selftest", metavar="DIR", help="render offscreen screenshots with fake devices and exit")
+    parser.add_argument("--restart", action="store_true", help="internal: started again by ControlPhone after a mode/data change")
     parser.add_argument("--version", action="version", version=f"ControlPhone {__version__}")
     args = parser.parse_args(argv)
 
@@ -154,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     store = Store(args.data_dir) if args.data_dir else Store()
+    from . import dataimport
+
+    dataimport.set_store_dir(store.data_dir)
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("ControlPhone")
@@ -174,25 +212,40 @@ def main(argv: list[str] | None = None) -> int:
     init_i18n(lang)
 
     if args.selftest:
-        from .fakedevices import create_fake_manager, make_fake_actions
+        from .fakedevices import add_fake_recovery, create_fake_manager, make_fake_actions
 
         manager = create_fake_manager(store)
+        add_fake_recovery(manager)
         win = MainWindow(store=store, manager=manager, actions=make_fake_actions(manager), single=args.single)
         run_selftest(win, args.selftest)
         return 0
 
-    win = MainWindow(store=store, single=args.single)
-    win.showMaximized()
-    if args.single:
-        # open the viewer for the chosen single device once it comes online
-        def try_open_single():
-            for d in win.manager.list():
-                if d.active_addr == args.single or d.id == args.single or d.serial == args.single:
-                    win.open_viewer(d.id)
-                    return
-            QTimer.singleShot(500, try_open_single)
+    if not args.restart:
+        _offer_previous_data(store, app)
 
-        QTimer.singleShot(500, try_open_single)
+    single_addr = args.single
+    mode = args.mode
+    if mode not in (None, "all", "pick", "single", "ask"):
+        parser.error(f"invalid --mode {mode!r}")
+    if mode == "single" and single_addr is None:
+        if args.rest:
+            single_addr = args.rest[0]
+        else:
+            mode = "pick"
+    if mode is None:
+        mode = "ask" if single_addr is None else "all"
+    if mode in ("ask", "pick"):
+        from .mode_window import ModeWindow
+
+        mw = ModeWindow(store=store, start_with_list=(mode == "pick"))
+        mw.setModal(True)
+        mw.exec()
+        if not mw.chosen:
+            return 0
+        single_addr = mw.single_addr
+
+    win = MainWindow(store=store, single=single_addr)
+    win.showMaximized()
     return app.exec()
 
 

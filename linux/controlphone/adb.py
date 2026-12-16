@@ -425,6 +425,111 @@ def _adb_connections(port_hex: str) -> tuple[int | None, list[int]]:
     return adb_pid, sorted(others)
 
 
+# ---------- other adb servers (ports other than our own) ----------
+def host_query(port: int, cmd: str, timeout: float = 3.0) -> str:
+    """Send a host:* command to an adb server listening on any port. Empty string for host:kill."""
+    sock = socket.create_connection((ADB_HOST, port), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(_encode(cmd))
+        _expect_okay(sock)
+        if cmd == "host:kill":
+            return ""
+        head = _read_exact(sock, 4)
+        ln = int(head.decode("ascii"), 16)
+        return _read_exact(sock, ln).decode("utf-8", "replace") if ln else ""
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def find_other_servers() -> list[dict]:
+    """Other adb servers (different port) started by other programs and holding phones."""
+    res: list[dict] = []
+    # list listening TCP sockets on 127.0.0.1:<port>
+    listen: dict[int, int] = {}
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = Path(path).read_text(encoding="ascii", errors="ignore").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) < 10:
+                continue
+            laddr, lport_hex = f[1].split(":")
+            state = f[3]
+            inode = f[9]
+            port = int(lport_hex, 16)
+            if state != "0A" or port == ADB_PORT:
+                continue
+            if not (laddr.endswith("0100007F") or laddr.endswith("0000000000000000FFFF00000100007F") or laddr == "00000000"):
+                continue
+            listen[port] = inode
+    if not listen:
+        return []
+    # map inode -> pid
+    for pid_dir in Path("/proc").iterdir():
+        if not pid_dir.name.isdigit():
+            continue
+        try:
+            pname = (pid_dir / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if pname.lower() != "adb":
+            continue
+        try:
+            fds = list((pid_dir / "fd").iterdir())
+        except OSError:
+            continue
+        hit = None
+        for fd in fds:
+            try:
+                t = os.readlink(fd)
+            except OSError:
+                continue
+            if t.startswith("socket:["):
+                ino = t[8:-1]
+                for port, linode in listen.items():
+                    if ino == linode:
+                        hit = port
+                        break
+            if hit:
+                break
+        if hit is None:
+            continue
+        try:
+            out = host_query(hit, "host:devices", 3.0)
+            serials = [line.split("\t")[0].strip() for line in out.splitlines() if line.strip()]
+            if serials:
+                try:
+                    started = (pid_dir / "stat").stat().st_mtime
+                except OSError:
+                    started = 0.0
+                res.append({"port": hit, "pid": int(pid_dir.name), "started": started, "serials": serials})
+        except Exception:  # noqa: BLE001
+            continue
+    return res
+
+
+def kill_server_on_port(port: int) -> bool:
+    if port == ADB_PORT:
+        return False
+    try:
+        host_query(port, "host:kill", 3.0)
+    except Exception:  # noqa: BLE001
+        pass
+    for _ in range(10):
+        time.sleep(0.3)
+        try:
+            host_query(port, "host:version", 1.0)
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
 def _proc_name(pid: int) -> str:
     try:
         return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip() or f"PID {pid}"

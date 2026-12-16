@@ -456,7 +456,7 @@ class DialogsMixin:
                 ("Số thứ tự", str(dev.num)),
                 ("Tên", dev.label if dev.label else "—"),
                 ("Model", f"{dev.manufacturer} {dev.model}"),
-                ("Android", f"{dev.android} (SDK {dev.sdk})"),
+                ("Android", f"{dev.android} (SDK {dev.sdk})" if dev.android else ("Recovery" if dev.in_recovery else "—")),
                 ("Serial phần cứng", dev.id),
                 ("Kết nối", "\n".join(f"{t.upper()}: {a}" for a, t in dev.transports.items())),
                 ("Đang dùng", f"{dev.transport.upper()} · {dev.serial}" if dev.transport else "—"),
@@ -477,11 +477,18 @@ class DialogsMixin:
             grid.setColumnStretch(1, 1)
 
         fill()
-        d.add_action(
-            "Cập nhật", "",
-            lambda: (self.manager.refresh_info(dev), self.toast("Đang cập nhật…"), QTimer.singleShot(2500, fill), False)[-1],
-            "refresh",
-        )
+        def refresh():
+            self.manager.refresh_info(dev)
+            self.toast("Đang cập nhật…")
+
+            def again():
+                if d.isVisible():
+                    fill()
+                    QTimer.singleShot(2500, again)
+
+            QTimer.singleShot(2500, again)
+
+        d.add_action("Cập nhật", "", refresh, "refresh")
         d.add_action("Đóng", "Primary")
         d.show()
 
@@ -515,6 +522,47 @@ class DialogsMixin:
         name.setFocus()
 
     # ---------------- settings ----------------
+    def _import_previous(self, owner, from_data_dir):
+        from .. import dataimport
+
+        try:
+            from_path = Path(from_data_dir).resolve()
+            own = Path(self.store.data_dir).resolve()
+        except OSError:
+            return
+        if from_path == own or from_path == own / "data":
+            self.toast("Đây chính là thư mục dữ liệu đang dùng", "err")
+            return
+        if not confirm(
+            self, "Nhập dữ liệu từ bản cũ",
+            T("Dùng dữ liệu (số thứ tự, tên, nhóm, cài đặt) trong:\n{0}\n\nDữ liệu hiện tại được sao lưu (.before-import-…). ControlPhone sẽ khởi động lại.", str(from_path)),
+            "Nhập & khởi động lại",
+        ):
+            return
+        try:
+            self.store.suspend_saving()
+            # from_data_dir may be the data folder itself or the app folder that contains data/
+            src = from_path if (from_path / "config.json").is_file() else from_path / "data"
+            dataimport.import_data(src, self.store.data_dir)
+        except Exception as e:  # noqa: BLE001
+            self.toast(T("Không nhập được dữ liệu: {0}", str(e)), "err", 8000)
+            return
+        self._restart_in("all")
+
+    def _restart_in(self, mode_args: str):
+        import subprocess
+        import sys
+
+        cmd = [sys.executable, "-m", "controlphone", "--mode", mode_args, "--data-dir", str(self.store.data_dir)]
+        if self.store.ui.get("lang"):
+            cmd += ["--lang", str(self.store.ui["lang"])]
+        try:
+            subprocess.Popen(cmd, env=dict(os.environ), start_new_session=True)
+        except OSError as e:
+            self.toast(str(e), "err")
+            return
+        self.close()
+
     def dlg_settings(self):
         s = self.store.settings
         d = Dlg(self, "Cài đặt", 860, 760)
@@ -587,7 +635,35 @@ class DialogsMixin:
         d.add_field("Thư mục lưu ảnh chụp", sd_row)
         data_path = QLineEdit(str(self.store.data_dir))
         data_path.setReadOnly(True)
-        d.add_field("Thư mục dữ liệu (số thứ tự, tên, nhóm máy)", data_path)
+        from .widgets import icon as _ic, icon_btn as _ib, make_menu as _mm, show_menu as _sm
+        from ..dataimport import find_previous
+
+        import_btn = _ib("upload", "Nhập dữ liệu từ bản cũ…", "icon")
+
+        def do_import():
+            items = []
+            for c in find_previous(own_data_dir=self.store.data_dir)[:8]:
+                import time as _t
+
+                label_txt = f"{c.dir}  ·  {T('{0} máy', c.phones)}  ·  {_t.strftime('%d/%m %H:%M', _t.localtime(c.modified))}"
+                items.append((label_txt, "folder", lambda cd=c: self._import_previous(d, cd)))
+            if items:
+                items.append(None)
+            items.append((T("Chọn tệp config.json khác…"), "file", lambda: pick_other()))
+            _sm(_mm(d, items), import_btn.mapToGlobal(QPoint(0, import_btn.height())))
+
+        def pick_other():
+            f, _ = QFileDialog.getOpenFileName(d, T("Chọn tệp config.json khác…"), "", "config.json (config.json);;All (*)")
+            if f:
+                self._import_previous(d, Path(f).parent.parent)
+
+        import_btn.clicked.connect(do_import)
+        data_row = QWidget()
+        drl = QHBoxLayout(data_row)
+        drl.setContentsMargins(0, 0, 0, 0)
+        drl.addWidget(data_path, 1)
+        drl.addWidget(import_btn)
+        d.add_field("Thư mục dữ liệu (số thứ tự, tên, nhóm máy)", data_row)
         sw_enc = d.add_check("Lưới dùng bộ mã hoá phần mềm trên điện thoại (mặc định: bộ mã hoá phần cứng, tự chọn theo danh sách encoder của máy)", bool(s["softwareEncoder"]))
         screen_off = d.add_check("Tự tắt màn hình điện thoại khi kết nối (vẫn xem & điều khiển được, tiết kiệm pin — thoát app màn hình tự bật lại)", bool(s["screenOffOnConnect"]))
         power_on = d.add_check("Đánh thức điện thoại khi kết nối", bool(s["powerOnConnect"]))
@@ -595,6 +671,8 @@ class DialogsMixin:
         stop_adb = d.add_check("Tắt ADB khi thoát ControlPhone (mặc định tắt: adb vẫn chạy cho các chương trình khác đang dùng điện thoại)", bool(s["killAdbOnExit"]))
         auto_key = d.add_check("ROOT: tự cấy khoá uỷ quyền khi máy kết nối (khỏi hỏi \"Cho phép gỡ lỗi USB\")", bool(s["autoPersistKey"]))
         focus = d.add_check("Khi phóng to 1 máy: ẩn các máy khác và ngừng giải mã / vẽ hình của chúng (vẫn điều khiển đồng bộ)", bool(s["focusViewer"]))
+        lan_auto = d.add_check("Chế độ OTG/LAN: tự tìm và kết nối điện thoại trong mạng LAN (box chuyển máy sang cổng mạng, không còn cáp USB tới máy tính); máy root cắm USB lần đầu được tự bật ADB qua mạng", bool(s.get("lanAuto")))
+        lan_ports = d.add_input("OTG/LAN: cổng ADB qua mạng cần tìm (vd. 5555, hoặc 5555,15555)", str(s.get("lanPorts") or "5555"))
         d.add_note("\n".join("• " + T(x) for x in [
             "Thay đổi chất lượng lưới sẽ kết nối lại luồng của tất cả máy.",
             "Chuột trên màn hình nhỏ = ngón tay (chạm, vuốt, nhấn giữ).",
@@ -640,6 +718,10 @@ class DialogsMixin:
             s["autoPersistKey"] = auto_key.isChecked()
             s["softwareEncoder"] = sw_enc.isChecked()
             s["focusViewer"] = focus.isChecked()
+            s["lanAuto"] = lan_auto.isChecked()
+            from ..devices import parse_ports
+
+            s["lanPorts"] = ",".join(str(x) for x in parse_ports(lan_ports.text()))
             self.store.save()
             self.manager.start_limiter.set_n(s["maxParallelStart"])
             after = (
@@ -655,6 +737,8 @@ class DialogsMixin:
                     self.manager.acquire_hq(vd)
             if pref_before != s["preferTransport"]:
                 self.manager.reapply_transport_preference()
+            if s["lanAuto"]:
+                self.manager._lan_discover_async()
             self.toast("Đã lưu cài đặt", "ok")
             return True
 

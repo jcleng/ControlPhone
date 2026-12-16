@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import adb
+from . import adb, pckeyboard
 from . import protocol as P
 from .devices import PhoneDevice, local_hosts, local_subnets
 from .store import Store
@@ -149,6 +149,9 @@ class Actions:
             "pushkey": self._op_pushkey,
             "stayawake": self._op_stayawake,
             "brightness": self._op_brightness,
+            "lanprep": self._op_lanprep,
+            "pckbd": self._op_pckbd,
+            "phonekbd": self._op_phonekbd,
         }
 
     def _op_shell(self, d, addr, p):
@@ -334,6 +337,29 @@ class Actions:
         v = 7 if p.get("on") else 0
         adb.shell(addr, f"settings put global stay_on_while_plugged_in {v}", 10)
         return True, ("Luôn sáng khi cắm sạc" if p.get("on") else "Tắt luôn sáng")
+
+    def _op_lanprep(self, d, addr, p):
+        return self.manager.prepare_lan(d, addr)
+
+    def _op_pckbd(self, d, addr, p):
+        ok, msg, prev = pckeyboard.enable(addr)
+        if ok:
+            meta = self.store.meta(d.id)
+            meta["pcKeyboard"] = True
+            if prev is not None:
+                meta["prevIme"] = prev
+            self.store.save()
+            self.manager.changed()
+        return ok, msg
+
+    def _op_phonekbd(self, d, addr, p):
+        prev = self.store.meta(d.id).get("prevIme")
+        ok, msg = pckeyboard.disable(addr, prev)
+        if ok:
+            self.store.meta(d.id)["pcKeyboard"] = False
+            self.store.save()
+            self.manager.changed()
+        return ok, msg
 
     def _op_brightness(self, d, addr, p):
         try:

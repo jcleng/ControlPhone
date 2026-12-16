@@ -9,9 +9,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from . import adb
+from . import adb, autoboot, pckeyboard
 from . import protocol as P
 from .decoder import H264Decoder
+from .recovery import RecoverySession
 from .scrcpy import (
     SW_ENCODER,
     ScrcpyOptions,
@@ -208,6 +209,9 @@ class PhoneDevice:
         self.visible = True
         self.no_sw_encoder = False
         self.no_codec_options = False
+        self.recovery: RecoverySession | None = None
+        self.auto_boot_target = False
+        self.auto_boot_ok = False
         self.restart_generation = 0
         self.restart_timer: threading.Timer | None = None
         self.watching = False
@@ -255,6 +259,61 @@ class PhoneDevice:
     @property
     def is_online(self) -> bool:
         return self.status == "online"
+
+    @property
+    def in_recovery(self) -> bool:
+        return self.recovery is not None
+
+    @property
+    def pc_keyboard_on(self) -> bool:
+        return (not self.pending) and bool(self._meta_cache().get("pcKeyboard"))
+
+    @property
+    def overlay_kind(self) -> str:
+        if self.pending or self.status == "offline":
+            return "err"
+        if self.status == "connecting" and self.start_fails >= 3:
+            return "err"
+        if self.in_recovery and self.is_online:
+            return "" if self.has_frame else "spin"
+        if (self.zoomed or self.paused) and self.is_online:
+            return "soft"
+        if self.status == "connecting" or not self.has_frame:
+            return "spin"
+        return "" if self.live else "pause"
+
+    @property
+    def overlay_title(self) -> str:
+        if self.pending:
+            return self.status
+        if self.status == "offline":
+            return "Mất kết nối"
+        if self.status == "connecting" and self.start_fails >= 3:
+            return "Không khởi động được scrcpy trên máy này (Android {0})"
+        if self.zoomed and self.is_online:
+            return "Đang xem ở màn hình lớn"
+        if self.paused and self.is_online:
+            return "Tạm dừng xem"
+        if self.status == "connecting" or not self.has_frame:
+            if self.is_online and self.error == "":
+                return ""
+            return self.error if self.error else "Đang kết nối…"
+        return ""
+
+    @property
+    def overlay_sub(self) -> str:
+        if self.pending:
+            return self.error
+        if self.status == "connecting" and self.start_fails > 0 and self.last_start_error:
+            s = self.last_start_error[:220]
+            if self.start_fails >= 3:
+                s += "\n" + "Tự thử lại mỗi phút · nhật ký: data/logs"
+            return s
+        if self.paused and self.is_online and not self.zoomed:
+            return "Vẫn điều khiển được"
+        if self.status == "offline" and self.auto_boot_target and not self.auto_boot_ok:
+            return "Chưa có autoboot: máy có thể đang ở màn hình sạc — bấm nút nguồn máy này một lần"
+        return ""
 
     def _meta_cache(self) -> dict:
         return getattr(self, "_meta", {})
@@ -312,18 +371,6 @@ class PhoneDevice:
         return ""
 
     @property
-    def overlay_kind(self) -> str:
-        if self.pending or self.status == "offline":
-            return "err"
-        if self.status == "connecting" and self.start_fails >= 3:
-            return "err"
-        if (self.zoomed or self.paused) and self.is_online:
-            return "soft"
-        if self.status == "connecting" or not self.has_frame:
-            return "spin"
-        return "" if self.live else "pause"
-
-    @property
     def control_session(self) -> ScrcpySession | None:
         if self.thumb and self.thumb.running:
             return self.thumb
@@ -335,12 +382,16 @@ class PhoneDevice:
 
     @property
     def frames(self):
+        if self.recovery is not None:
+            return self.recovery.output
         if self.thumb_decoder:
             return self.thumb_decoder.output
         return None
 
     @property
     def hq_frames(self):
+        if self.recovery is not None:
+            return self.recovery.hq_output
         if self.hq_decoder:
             return self.hq_decoder.output
         return None
@@ -372,6 +423,18 @@ class DeviceManager:
         self._info_stop = threading.Event()
         self._key_checked: set[str] = set()
         self._single_addr: str | None = None
+        self.single_addr: str | None = None
+        self.lan_busy = False
+        self.healing: dict[str, int] = {}  # xwdb addr currently used temporarily
+        self.last_heal: dict[str, float] = {}
+        self.healing_lock = threading.Lock()
+        self.discovering = False
+        self.last_discover = -120.0
+        self.net_offline_since: dict[str, float] = {}
+        self.wifi_backoff: dict[str, tuple[int, float]] = {}
+        self.lan_backoff: dict[str, tuple[int, float]] = {}
+        self.recovery_addrs: dict[str, str] = {}  # addr -> id
+        self.addr_filter = None  # optional Callable[[str], bool] for tests
 
     # ---------- logging / change ----------
     def emit_log(self, level: str, msg: str) -> None:
@@ -393,8 +456,14 @@ class DeviceManager:
             )
             self._tracker.start()
 
+        # legacy duplicated serials list is no longer used (serial USB is the identity)
+        if self.store.state.get("dupSerials"):
+            self.store.state["dupSerials"] = []
+            self.store.save()
         threading.Thread(target=boot, name="adb-boot", daemon=True).start()
         threading.Thread(target=self._info_loop, name="cp-info", daemon=True).start()
+        if self.store.settings.get("lanAuto"):
+            threading.Timer(4.0, self._lan_discover_async).start()
 
     def stop(self) -> None:
         self.stopping = True
@@ -406,16 +475,25 @@ class DeviceManager:
         with self.lock:
             for d in list(self.devices.values()):
                 self._stop_sessions(d)
+                if d.recovery is not None:
+                    r = d.recovery
+                    d.recovery = None
+                    r.close("dừng")
 
     def _info_loop(self) -> None:
         while not self._info_stop.wait(20):
             if self.stopping:
                 return
             try:
+                now = time.monotonic()
                 for d in self._list():
-                    if d.active_addr and not d.pending:
+                    if d.active_addr and not d.pending and not self._is_recovery(d):
                         self.refresh_info(d)
+                # re-check unauthorized phones only when the device list changes; periodic heal like C# HealUnauthorized
+                self.heal_unauthorized()
+                self.drop_dead_net_transports()
                 self._auto_reconnect_wifi()
+                self._lan_discover_async()
             except Exception as e:  # noqa: BLE001
                 self.emit_log("warn", str(e))
 
@@ -465,57 +543,102 @@ class DeviceManager:
         return f"#{meta.get('num')} {meta.get('label') or d.model or d.id}"
 
     # ---------- track devices ----------
+    @staticmethod
+    def _is_single_target(single: str | None, addr: str) -> bool:
+        if single is None:
+            return True
+        if addr == single:
+            return True
+        return adb.parse_addr(addr)[0] == adb.parse_addr(single)[0]
+
     def _on_track(self, lst: list[dict]) -> None:
+        if self.stopping:
+            return
+        if self.single_addr is not None:
+            lst = [x for x in lst if self._is_single_target(self.single_addr, x.get("addr") or x["serial"])]
+        if self.addr_filter is not None:
+            lst = [x for x in lst if self.addr_filter(x.get("addr") or x["serial"])]
+        with self.healing_lock:
+            healing = set(self.healing.keys())
+        if healing:
+            lst = [x for x in lst if (x.get("addr") or x["serial"]) not in healing]
         self.last_track = lst
         serials = [x["serial"] for x in lst]
         self.dup_count = len(lst) - len(set(serials))
         seen = {x.get("addr") or x["serial"]: x["state"] for x in lst}
         removed: list[tuple[str, PhoneDevice]] = []
         with self.lock:
-            for serial, hw_id in list(self.serial_to_id.items()):
-                if seen.get(serial) != "device":
-                    del self.serial_to_id[serial]
-                    forget_pushed(serial)
-                    d = self.devices.get(hw_id)
-                    if d:
-                        removed.append((serial, d))
-            # pending placeholders no longer present
+            for addr, hw_id in list(self.serial_to_id.items()):
+                if seen.get(addr) == "device":
+                    continue
+                del self.serial_to_id[addr]
+                forget_pushed(addr)
+                d = self.devices.get(hw_id)
+                if d:
+                    removed.append((addr, d))
+            # devices that left recovery state (rebooted to Android / unplugged)
+            for addr in list(self.recovery_addrs.keys()):
+                if seen.get(addr) != "recovery":
+                    self._detach_recovery(addr)
+            # pending placeholders no longer matching
             for hw_id, d in list(self.devices.items()):
+                if not d.pending:
+                    continue
                 st = seen.get(d.active_addr) if d.active_addr else None
                 keep_error = d.status == "error" and st == "device"
-                if d.pending and not keep_error and st != d.status:
+                if not keep_error and st != d.status:
+                    t = self.probe_timers.pop(hw_id, None) or (self.probe_timers.pop(d.active_addr or "", None))
+                    if t:
+                        t.cancel()
                     self.devices.pop(hw_id, None)
                     self.by_vid.pop(d.vid, None)
-        for serial, d in removed:
-            self._detach(d, serial)
+        for addr, d in removed:
+            self._detach(d, addr)
+        now = time.monotonic()
+        for k in list(self.net_offline_since.keys()):
+            if seen.get(k) != "offline":
+                self.net_offline_since.pop(k, None)
         for x in lst:
-            serial = x.get("addr") or x["serial"]
+            addr = x.get("addr") or x["serial"]
+            if x["state"] == "offline" and adb.is_wifi_serial(addr):
+                self.net_offline_since.setdefault(addr, now)
+        for x in lst:
+            addr = x.get("addr") or x["serial"]
             state = x["state"]
+            if state == "offline" and adb.is_wifi_serial(addr):
+                continue
             if state == "device":
-                if serial not in self.serial_to_id and serial not in self.probing:
-                    threading.Thread(target=self._probe, args=(serial,), daemon=True).start()
+                if addr not in self.serial_to_id and addr not in self.probing:
+                    threading.Thread(target=self._probe, args=(addr,), daemon=True).start()
+            elif state == "recovery":
+                self._attach_recovery(addr)
             else:
-                pid = "pending:" + serial
+                pid = "pending:" + addr
                 with self.lock:
                     d = self.devices.get(pid)
                     if d is None:
                         d = PhoneDevice(pid)
                         d.pending = True
-                        d.active_addr = serial
-                        d.transports[serial] = "wifi" if adb.is_wifi_serial(serial) else "usb"
-                        d.model = serial
+                        d.active_addr = addr
+                        d.transports[addr] = "wifi" if adb.is_wifi_serial(addr) else "usb"
+                        d.model = addr
                         self._add(d)
-                        self._meta_refresh(d)
+                        d._meta = {}
                     d.status = state
                     if state == "unauthorized":
-                        d.error = "Hãy bấm \"Cho phép gỡ lỗi USB\" trên điện thoại"
+                        err = "Hãy bấm \"Cho phép gỡ lỗi USB\" trên điện thoại"
                     else:
-                        d.error = "Thiết bị đang " + state
+                        err = "Thiết bị đang " + state
+                    if state == "unauthorized" and self._try_heal_via_xwdb(addr):
+                        err = "Đang tự cấp lại quyền ADB qua xwdb…"
+                    d.error = err
                 self.changed()
         self.serial_states = seen
         self.changed()
 
     def _probe(self, addr: str) -> None:
+        if self.single_addr is not None and not self._is_single_target(self.single_addr, addr):
+            return
         with self.lock:
             if addr in self.probing:
                 return
@@ -603,10 +726,31 @@ class DeviceManager:
             if typ == "wifi":
                 self._remember_wifi(hw_id, addr)
             d._meta = self.store.meta(hw_id)
+            # OTG/LAN: phone keeps running gnirehtet (PC-shared VPN tun0) even after it moved to Ethernet
+            if typ == "wifi" and self.store.settings.get("lanAuto"):
+                threading.Thread(target=self._stop_gnirehtet, args=(addr,), daemon=True).start()
+            # OTG/LAN: rooted phone plugged in by USB for the first time gets ADB over network enabled
+            if (self.store.settings.get("lanAuto") and typ == "usb" and d.root
+                    and not self.store.meta(hw_id).get("lanReady")):
+                threading.Thread(target=self.prepare_lan, args=(d, addr), daemon=True).start()
             # root: persist adb key once (and disable 7-day revocation on Android 11+)
             if hw_id not in self._key_checked:
                 self._key_checked.add(hw_id)
                 threading.Thread(target=self._root_key_guard, args=(addr, d), daemon=True).start()
+            # autoboot for box phones (no power button)
+            d.auto_boot_target = autoboot.applies(d.root, d.sdk)
+            if d.auto_boot_target and not autoboot.done(hw_id):
+                def run_autoboot():
+                    ok, _ = autoboot.ensure(hw_id, addr, self.store)
+                    if ok:
+                        d.auto_boot_ok = True
+                        self.changed()
+                threading.Thread(target=run_autoboot, daemon=True).start()
+            elif d.auto_boot_target:
+                d.auto_boot_ok = True
+            # PC-input-only mode: keyboard may change after a reboot -> select it again
+            if self.store.meta(hw_id).get("pcKeyboard"):
+                threading.Thread(target=lambda: pckeyboard.ensure(addr), daemon=True).start()
             if self.store.settings.get("screenOffOnConnect"):
                 threading.Thread(target=self._ensure_stay_on, args=(addr,), daemon=True).start()
             self._choose_transport(d)
@@ -633,12 +777,40 @@ class DeviceManager:
             if not d.root or not self.store.settings.get("autoPersistKey", True):
                 return
             meta = self.store.meta(d.id)
+            # remember xwdb (Xiaowei's own root adbd on WiFi port 15555) for healing unauthorized USB phones
+            if not adb.is_wifi_serial(addr):
+                try:
+                    xw = adb.shell(
+                        addr,
+                        'su -c \'pidof xwdb >/dev/null && ip -f inet addr show wlan0 | grep -m1 -o "inet [0-9.]*"\'; echo XW_DONE',
+                        10.0,
+                    )
+                    if "XW_DONE" in xw:
+                        m = re.search(r"inet ([\d.]+)", xw)
+                        xw_addr = f"{m.group(1)}:15555" if m else None
+                        if xw_addr != meta.get("xwdb"):
+                            meta["xwdb"] = xw_addr
+                            self.store.save()
+                except Exception:  # noqa: BLE001
+                    pass
             if meta.get("keyPushed"):
                 return
             ok, _ = adb.persist_adb_key(addr)
             if ok:
                 meta["keyPushed"] = True
                 self.store.save()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _stop_gnirehtet(self, addr: str) -> None:
+        try:
+            adb.shell(
+                addr,
+                "ip -o -f inet addr show eth0 2>/dev/null | grep -q inet && "
+                "ip -o link show tun0 >/dev/null 2>&1 && pidof com.genymobile.gnirehtet >/dev/null && "
+                "am force-stop com.genymobile.gnirehtet; true",
+                15.0,
+            )
         except Exception:  # noqa: BLE001
             pass
 
@@ -781,6 +953,460 @@ class DeviceManager:
             hist.append(addr)
         self.store.save()
 
+    # ---------- recovery (TWRP...) ----------
+    def _is_recovery(self, d: PhoneDevice) -> bool:
+        return d.active_addr is not None and d.active_addr in self.recovery_addrs
+
+    def _attach_recovery(self, addr: str) -> None:
+        if addr in self.recovery_addrs:
+            return
+        wifi = adb.is_wifi_serial(addr)
+        hw_id = None
+        if wifi:
+            for k, m in list(self.store.state["devices"].items()):
+                if isinstance(m, dict) and m.get("wifi") == addr:
+                    hw_id = k
+                    break
+            if not hw_id:
+                hw_id = "wifi:" + addr
+        else:
+            hw_id = adb.parse_addr(addr)[0]
+        with self.lock:
+            pend = self.devices.get("pending:" + addr)
+            if pend:
+                self._remove(pend)
+            d = self.devices.get(hw_id)
+            if d is None:
+                d = PhoneDevice(hw_id)
+                self._add(d)
+            self._stop_sessions(d)
+            self.recovery_addrs[addr] = hw_id
+            d.transports[addr] = "wifi" if wifi else "usb"
+            d.active_addr = addr
+            d.status = "connecting"
+            d.error = ""
+            d.has_frame = False
+            d._meta = self.store.meta(hw_id)
+        self._start_recovery(d, addr)
+        self.changed()
+
+    def _start_recovery(self, d: PhoneDevice, addr: str) -> None:
+        r = RecoverySession(addr)
+        d.recovery = r
+        d.status = "connecting"
+        d.error = ""
+        d.has_frame = False
+        self.changed()
+
+        def on_info():
+            if d.recovery is r:
+                d.video_w, d.video_h = r.screen_w, r.screen_h
+                self.changed()
+
+        def on_ended(reason: str):
+            self._on_recovery_ended(d, r, reason)
+
+        r.on_info_changed = on_info
+        r.on_ended = on_ended
+
+        def run():
+            try:
+                r.start()
+                if d.recovery is not r:
+                    return
+                d.status = "online"
+                d.error = ""
+                d.model = f"{r.name} · {r.device}" if r.device else r.name
+                d.android = ""
+                d.battery = None
+                self.changed()
+            except Exception as e:  # noqa: BLE001
+                if d.recovery is r:
+                    d.error = str(e)
+                self.changed()
+                r.close("lỗi")
+
+        threading.Thread(target=run, name="recovery-start", daemon=True).start()
+
+    def _on_recovery_ended(self, d: PhoneDevice, r: RecoverySession, reason: str) -> None:
+        if d.recovery is not r:
+            return
+        d.recovery = None
+        addr = r.addr
+        if self.stopping or addr not in self.recovery_addrs:
+            return
+        d.status = "connecting"
+        if not d.error:
+            d.error = reason
+        d.has_frame = False
+        self.changed()
+
+        def retry():
+            if (not self.stopping and d.recovery is None and addr in self.recovery_addrs
+                    and d.active_addr == addr):
+                self._start_recovery(d, addr)
+
+        t = threading.Timer(4.0, retry)
+        t.daemon = True
+        t.start()
+
+    def _detach_recovery(self, addr: str) -> None:
+        with self.lock:
+            hw_id = self.recovery_addrs.pop(addr, None)
+            if hw_id is None:
+                return
+            d = self.devices.get(hw_id)
+            if d is None:
+                return
+            r = d.recovery
+            d.recovery = None
+            if r is not None:
+                r.close("recovery kết thúc")
+            d.transports.pop(addr, None)
+            if d.active_addr == addr:
+                d.active_addr = None
+            d.has_frame = False
+        self._choose_transport(d)
+        self.changed()
+
+    # ---------- OTG / LAN ----------
+    @staticmethod
+    def pick_lan_targets(open_ports: list[tuple[str, int]], ports: list[int]) -> list[str]:
+        """A phone opening several ports (e.g. 5555 and 15555): only connect the port that comes first in settings."""
+        grouped: dict[str, list[tuple[str, int]]] = {}
+        for ip, port in open_ports:
+            grouped.setdefault(ip, []).append((ip, port))
+        order = {p: i for i, p in enumerate(ports)}
+        out = []
+        for ip, items in grouped.items():
+            best = min(items, key=lambda o: order.get(o[1], len(ports)))
+            out.append(f"{best[0]}:{best[1]}")
+        return out
+
+    def scan_lan_open(self, ports: list[int], skip_ips: set[str]) -> list[tuple[str, int]]:
+        import socket
+
+        hosts = [h for h in local_hosts() if h not in skip_ips]
+        open_ports: list[tuple[str, int]] = []
+        sem = threading.Semaphore(128)
+        lock = threading.Lock()
+
+        def check(h: str, port: int):
+            with sem:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(0.5)
+                try:
+                    if s.connect_ex((h, port)) == 0:
+                        with lock:
+                            open_ports.append((h, port))
+                finally:
+                    s.close()
+
+        threads = [threading.Thread(target=check, args=(h, p), daemon=True) for h in hosts for p in ports]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return open_ports
+
+    def _lan_discover_async(self) -> None:
+        """OTG/LAN mode: box switched phones to Ethernet. Scan the LAN for phones with ADB over network and connect them."""
+        if not self.store.settings.get("lanAuto") or self.stopping or self.single_addr is not None or self.lan_busy:
+            return
+        self.lan_busy = True
+
+        def work():
+            try:
+                ports = parse_ports(str(self.store.settings.get("lanPorts") or "5555"))
+                skip: set[str] = set()
+                for d in self._list():
+                    if d.has_usb and d.ip:
+                        skip.add(d.ip)
+                for a in list(self.serial_states.keys()):
+                    if adb.is_wifi_serial(a):
+                        skip.add(a.split(":")[0])
+                open_ports = self.scan_lan_open(ports, skip)
+                now = time.monotonic()
+                with self.healing_lock:
+                    healing = set(self.healing.keys())
+                targets = [
+                    a for a in self.pick_lan_targets(open_ports, ports)
+                    if (self.addr_filter is None or self.addr_filter(a))
+                    and a not in healing
+                    and not (a in self.lan_backoff and now < self.lan_backoff[a][1])
+                ]
+                sem = threading.Semaphore(8)
+
+                def connect_one(t: str):
+                    with sem:
+                        code, out = adb.run(["connect", t], 8.0)
+                        ok = ("connected to" in out.lower()) and ("unable" not in out.lower())
+                        if not ok:
+                            fails = self.lan_backoff.get(t, (0, 0.0))[0] + 1
+                            delay = min(20000.0 * (1 << min(fails, 3)), 120000.0)
+                            self.lan_backoff[t] = (fails, time.monotonic() + delay / 1000.0)
+                        else:
+                            self.lan_backoff.pop(t, None)
+                            self.wifi_backoff.pop(t, None)
+
+                ts = [threading.Thread(target=connect_one, args=(t,), daemon=True) for t in targets]
+                for t in ts:
+                    t.start()
+                for t in ts:
+                    t.join()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self.lan_busy = False
+
+        threading.Thread(target=work, name="lan-discover", daemon=True).start()
+
+    def prepare_lan(self, d: PhoneDevice, addr: str) -> tuple[bool, str]:
+        """Enable ADB over network on a USB-connected phone (before moving the box to OTG/LAN)."""
+        port = parse_ports(str(self.store.settings.get("lanPorts") or "5555"))[0]
+        if adb.is_wifi_serial(addr):
+            return True, "Máy đang kết nối qua mạng sẵn rồi"
+        try:
+            st = adb.shell(
+                addr,
+                "echo \"P=$(getprop service.adb.tcp.port)/$(getprop persist.adb.tcp.port)\"; "
+                "ip -o -f inet addr show scope global 2>/dev/null | awk '{print \"IF=\" $2 \" \" $4}'",
+                10.0,
+            )
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)
+        ip = ""
+        candidates = []
+        for m in re.finditer(r"IF=(\S+) (\d+\.\d+\.\d+\.\d+)", st):
+            name, cand = m.group(1), m.group(2)
+            if name.startswith("eth") or name.startswith("wlan"):
+                candidates.append((0 if name.startswith("eth") else 1, cand))
+        candidates.sort()
+        if candidates:
+            ip = candidates[0][1]
+        m = re.search(r"P=(\d*)/(\d*)", st)
+        cur_svc = m.group(1) if m else ""
+        cur_persist = m.group(2) if m else ""
+        persistent = cur_persist == str(port)
+        listening = cur_svc == str(port) or (cur_svc == "" and persistent)
+        if d.root:
+            ok, msg = adb.persist_adb_key(addr)
+            if not ok:
+                return False, "Chưa bật (tránh bị hỏi uỷ quyền qua mạng): " + msg
+            if listening and not persistent:
+                try:
+                    out = adb.shell(addr, f"su -c 'setprop persist.adb.tcp.port {port}; echo SET' 2>&1", 15.0)
+                except Exception as e:  # noqa: BLE001
+                    out = str(e)
+                if "SET" not in out:
+                    return False, out.strip()
+            elif not listening:
+                meta = self.store.meta(d.id)
+                meta["lanReady"] = True
+                self.store.save()
+                try:
+                    out = adb.shell(
+                        addr,
+                        f"su -c 'setprop persist.adb.tcp.port {port}; setprop service.adb.tcp.port {port}; "
+                        "echo SET; setprop ctl.restart adbd' 2>&1",
+                        20.0,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    out = "SET " + str(e)
+                if "SET" not in out:
+                    return False, out.strip()
+        elif not listening:
+            code, out = adb.run([*adb.sel(addr), "tcpip", str(port)], 15.0)
+            if code != 0:
+                return False, out
+        meta = self.store.meta(d.id)
+        meta["lanReady"] = True
+        if ip:
+            meta["wifi"] = f"{ip}:{port}"
+            hist = self.store.state["wifiHistory"]
+            if meta["wifi"] not in hist:
+                hist.append(meta["wifi"])
+        self.store.save()
+        self.store.save()
+        msg = (f"Đã bật ADB qua mạng: {ip}:{port}" if ip else f"Đã bật ADB qua mạng (cổng {port}) — máy chưa có IP")
+        msg += " · " + ("giữ sau khi khởi động lại" if d.root else "mất khi máy khởi động lại")
+        return True, msg
+
+    # ---------- xwdb healing (re-authorize unauthorized USB phones) ----------
+    def _try_heal_via_xwdb(self, addr: str) -> bool:
+        """USB phone stuck at 'unauthorized' but having Xiaowei's xwdb (root adbd on port 15555): enter via xwdb,
+        re-install the PC ADB key, disable the 7-day key expiry, drop xwdb and let USB reconnect."""
+        serial = adb.parse_addr(addr)[0]
+        if adb.is_wifi_serial(addr):
+            return False
+        meta = self.store.state["devices"].get(serial)
+        xw = meta.get("xwdb") if isinstance(meta, dict) else None
+        if not xw:
+            return self._discover_xwdb()
+        with self.healing_lock:
+            if xw in self.healing:
+                return True
+        now = time.monotonic()
+        if now - self.last_heal.get(serial, -1e9) < 60.0:
+            return False
+        self.last_heal[serial] = now
+        with self.healing_lock:
+            self.healing[xw] = 0
+        expect_aid = meta.get("androidId") if isinstance(meta, dict) else None
+
+        def work():
+            result = ""
+            try:
+                result = self._heal_via_xwdb(addr, xw, expect_aid)
+            except Exception as e:  # noqa: BLE001
+                result = str(e)
+            finally:
+                with self.healing_lock:
+                    self.healing.pop(xw, None)
+            ok = result == ""
+            self.emit_log(
+                "info" if ok else "err",
+                f"Đã tự cấp lại quyền ADB cho {serial} qua xwdb" if ok
+                else f"Không tự cấp lại quyền ADB cho {serial} qua xwdb: {result}",
+            )
+
+        threading.Thread(target=work, name="xwdb-heal", daemon=True).start()
+        return True
+
+    def _discover_xwdb(self) -> bool:
+        if self.discovering:
+            return True
+        now = time.monotonic()
+        if now - self.last_discover < 120.0:
+            return False
+        want = {
+            adb.parse_addr(k)[0] for k, v in self.serial_states.items()
+            if v == "unauthorized" and not adb.is_wifi_serial(k)
+        }
+        if not want:
+            return False
+        self.discovering = True
+        self.last_discover = now
+        known = set()
+        for m in self.store.state["devices"].values():
+            if isinstance(m, dict) and m.get("xwdb"):
+                known.add(m["xwdb"].split(":")[0])
+        for d in self._list():
+            if d.ip:
+                known.add(d.ip)
+
+        def work():
+            found: dict[str, str] = {}
+            try:
+                open_ips = [ip for ip, _p in self.scan_lan_open([15555], known)]
+                with self.healing_lock:
+                    for ip in open_ips:
+                        if len(found) >= len(want):
+                            break
+                        a = ip + ":15555"
+                        self.healing[a] = 0
+                        try:
+                            code, out = adb.run(["connect", a], 8.0)
+                            if "connected to" not in out:
+                                continue
+                            ids = ""
+                            for _ in range(3):
+                                if ids:
+                                    break
+                                try:
+                                    ids = adb.shell(
+                                        a,
+                                        "su -c 'cat /config/usb_gadget/*/strings/0x409/serialnumber' 2>/dev/null; "
+                                        "getprop ro.boot.serialno; getprop ro.serialno",
+                                        8.0,
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    time.sleep(0.8)
+                            for line in ids.splitlines():
+                                if line.strip() in want:
+                                    found[line.strip()] = a
+                                    break
+                        finally:
+                            adb.run(["disconnect", a], 5.0)
+                            self.healing.pop(a, None)
+            except Exception:  # noqa: BLE001
+                pass
+            for s, a in found.items():
+                self.store.meta(s)["xwdb"] = a
+            if found:
+                self.store.save()
+            self.discovering = False
+            if found:
+                for addr, state in list(self.serial_states.items()):
+                    if state == "unauthorized" and adb.parse_addr(addr)[0] in found:
+                        self._try_heal_via_xwdb(addr)
+
+        threading.Thread(target=work, name="xwdb-discover", daemon=True).start()
+        return True
+
+    def _heal_via_xwdb(self, usb_addr: str, xw: str, expect_aid: str | None) -> str:
+        try:
+            r = self._fix_key_via_xwdb(xw, expect_aid)
+        finally:
+            adb.run(["disconnect", xw], 8.0)
+        if r:
+            return r
+        adb.run([*adb.sel(usb_addr), "reconnect"], 8.0)
+        for _ in range(15):
+            time.sleep(1.0)
+            try:
+                top = adb.shell(
+                    usb_addr,
+                    "dumpsys activity activities | grep -m1 -E 'mResumedActivity|ResumedActivity:'",
+                    8.0,
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if "UsbDebuggingActivity" in top:
+                try:
+                    adb.shell(usb_addr, "input keyevent 4", 8.0)
+                except Exception:  # noqa: BLE001
+                    pass
+            return ""
+        return "USB vẫn chưa được cho phép sau khi cấy khoá"
+
+    def _fix_key_via_xwdb(self, xw: str, expect_aid: str | None) -> str:
+        code, out = adb.run(["connect", xw], 10.0)
+        if "connected to" not in out:
+            return out.strip() or "không kết nối được xwdb"
+        aid = ""
+        for _ in range(5):
+            if aid:
+                break
+            try:
+                aid = adb.shell(xw, "settings get secure android_id", 8.0).strip()
+            except Exception:  # noqa: BLE001
+                time.sleep(1.0)
+        if not aid:
+            return "xwdb không trả lời"
+        if expect_aid and aid.lower() != expect_aid.lower():
+            return f"{xw} là máy khác"
+        try:
+            adb.shell(xw, "settings put global adb_allowed_connection_time 0", 8.0)
+        except Exception:  # noqa: BLE001
+            pass
+        ok, msg = adb.persist_adb_key(xw)
+        return "" if ok else msg
+
+    def heal_unauthorized(self) -> None:
+        if self.stopping:
+            return
+        for addr, state in list(self.serial_states.items()):
+            if state == "unauthorized":
+                self._try_heal_via_xwdb(addr)
+
+    def drop_dead_net_transports(self) -> None:
+        now = time.monotonic()
+        for addr, since in list(self.net_offline_since.items()):
+            if now - since > 30.0:
+                self.net_offline_since.pop(addr, None)
+                threading.Thread(target=adb.run, args=(["disconnect", addr], 8.0), daemon=True).start()
+
     # ---------- transport ----------
     def _detach(self, d: PhoneDevice, addr: str) -> None:
         with self.lock:
@@ -823,7 +1449,8 @@ class DeviceManager:
 
     # ---------- sessions ----------
     def _thumb_wants_video(self, d: PhoneDevice) -> bool:
-        return self._single_addr is None and not self.is_paused(d) and not self.is_solo_hidden(d) and d.hq_refs == 0
+        single = self.single_addr if self.single_addr is not None else self._single_addr
+        return single is None and not self.is_paused(d) and not self.is_solo_hidden(d) and d.hq_refs == 0
 
     def _grid_encoder(self, d: PhoneDevice) -> str | None:
         return SW_ENCODER if (self.store.settings.get("softwareEncoder") and not d.no_sw_encoder) else None
@@ -857,7 +1484,7 @@ class DeviceManager:
         )
 
     def _ensure_thumb(self, d: PhoneDevice) -> None:
-        if self.stopping or d.thumb is not None or not d.active_addr or d.pending:
+        if self.stopping or d.thumb is not None or not d.active_addr or d.pending or self._is_recovery(d):
             return
         sess = ScrcpySession(
             d.active_addr,
@@ -1089,6 +1716,10 @@ class DeviceManager:
             t.stop()
         if h:
             h.stop()
+        rec = d.recovery
+        if rec is not None:
+            d.recovery = None
+            rec.close("dừng")
 
     def restart_sessions(self, d: PhoneDevice) -> None:
         self._stop_sessions(d)
@@ -1106,6 +1737,8 @@ class DeviceManager:
     def acquire_hq(self, d: PhoneDevice) -> None:
         d.hq_refs += 1
         d.hq_fails = 0
+        if self._is_recovery(d):
+            return
         self._ensure_hq(d)
         if d.hq_refs == 1:
             self._sync_thumb_mode(d)
@@ -1120,7 +1753,7 @@ class DeviceManager:
             self._sync_thumb_mode(d)
 
     def _sync_thumb_mode(self, d: PhoneDevice) -> None:
-        if d.pending or not d.active_addr:
+        if d.pending or not d.active_addr or self._is_recovery(d):
             return
         t = d.thumb
         if t and ((t.options.video is not False) == self._thumb_wants_video(d)):
@@ -1234,14 +1867,14 @@ class DeviceManager:
 
     # ---------- info ----------
     def refresh_info(self, d: PhoneDevice) -> None:
-        if d.info_busy:
+        if d.info_busy or self._is_recovery(d):
             return
         d.info_busy = True
 
         def run():
             try:
                 serial = d.active_addr
-                if not serial:
+                if not serial or self._is_recovery(d):
                     return
                 out = adb.shell(
                     serial,
@@ -1259,6 +1892,11 @@ class DeviceManager:
                 d.temp = int(temp) / 10.0 if (temp is not None and int(temp) > 0) else None
                 d.charging = bool(re.search(r"(AC|USB|Wireless) powered:\s*true", out))
                 d.ip = m(r"inet\s+(\d+\.\d+\.\d+\.\d+)") or ""
+                if d.ip:
+                    mx = self.store.state["devices"].get(d.id)
+                    if isinstance(mx, dict) and mx.get("xwdb") and mx["xwdb"] != d.ip + ":15555":
+                        mx["xwdb"] = d.ip + ":15555"
+                        self.store.save()
                 wake = m(r"mWakefulness=(\w+)")
                 d.screen_on = (wake == "Awake") if wake else None
                 self.changed()
@@ -1271,20 +1909,36 @@ class DeviceManager:
 
     # ---------- WiFi auto reconnect ----------
     def _auto_reconnect_wifi(self) -> None:
-        if not self.store.settings.get("autoReconnectWifi"):
+        single = self.single_addr if self.single_addr is not None else self._single_addr
+        if not self.store.settings.get("autoReconnectWifi") or self.stopping or single is not None:
             return
         connected = set(self.serial_states.keys())
+        now = time.monotonic()
         targets = []
         for hw_id, meta in list(self.store.state["devices"].items()):
-            wifi = meta.get("wifi")
+            wifi = meta.get("wifi") if isinstance(meta, dict) else None
             if not wifi or wifi in connected:
                 continue
             d = self.get(hw_id)
             if d and d.active_addr:
                 continue
+            bo = self.wifi_backoff.get(wifi)
+            if bo and now < bo[1]:
+                continue
             targets.append(wifi)
+
+        def connect_one(t: str):
+            code, out = adb.run(["connect", t], 6.0)
+            ok = ("connected to" in out.lower()) and ("unable" not in out.lower())
+            if ok:
+                self.wifi_backoff.pop(t, None)
+                return
+            fails = self.wifi_backoff.get(t, (0, 0.0))[0] + 1
+            delay = min(20000.0 * (1 << min(fails - 1, 5)), 600000.0)
+            self.wifi_backoff[t] = (fails, time.monotonic() + delay / 1000.0)
+
         for t in targets[:8]:
-            threading.Thread(target=adb.run, args=(["connect", t], 6.0), daemon=True).start()
+            threading.Thread(target=connect_one, args=(t,), daemon=True).start()
 
     # ---------- diagnostics ----------
     def diagnostics(self) -> dict:

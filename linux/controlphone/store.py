@@ -39,6 +39,8 @@ DEFAULT_SETTINGS = {
     "maxParallelStart": 6,
     "maxParallelJobs": 10,
     "screenshotDir": "",
+    "lanAuto": False,
+    "lanPorts": "5555",
 }
 
 

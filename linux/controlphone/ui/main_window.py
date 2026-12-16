@@ -63,6 +63,8 @@ class MainWindow(QWidget, DialogsMixin):
         self.single = single
         self._fake_mode = manager is not None
         self.manager = manager or DeviceManager(self.store, self.bridge, log=self._on_log, clipboard=self._on_phone_clipboard)
+        if single is not None:
+            self.manager.single_addr = single
         self.actions = actions or Actions(self.manager, self.bridge, self.store)
         self.selected: set[str] = set(self.store.ui.get("selected") or [])
         self.filter = self.store.ui.get("filter", "all")
@@ -100,6 +102,7 @@ class MainWindow(QWidget, DialogsMixin):
         self.setAttribute(Qt.WA_InputMethodEnabled, True)
 
         self._build_ui()
+        self._apply_mode_ui()
         self._wire_signals()
         self.apply_theme_from_store()
         self._apply_tile_width(self.store.ui.get("tileW", 180.0), save=False)
@@ -134,7 +137,8 @@ class MainWindow(QWidget, DialogsMixin):
         tl = QHBoxLayout(top)
         tl.setContentsMargins(8, 6, 8, 6)
         tl.setSpacing(6)
-        tl.addWidget(icon_btn("sidebar", "Ẩn/hiện thanh bên", "iconghost", self.toggle_sidebar))
+        self.btn_sidebar = icon_btn("sidebar", "Ẩn/hiện thanh bên", "iconghost", self.toggle_sidebar)
+        tl.addWidget(self.btn_sidebar)
         logo = QLabel(icon("phone"))
         logo.setAlignment(Qt.AlignCenter)
         logo.setFixedSize(24, 24)
@@ -190,6 +194,28 @@ class MainWindow(QWidget, DialogsMixin):
         self.btn_solo.hide()
         tl.addWidget(self.btn_solo)
 
+        # another adb server is holding phones: report via a button (no modal dialog mid-work)
+        self.btn_other_adb = btn("", "warn", "topbtnGhost", self._release_other_adb)
+        self.btn_other_adb.hide()
+        tl.addWidget(self.btn_other_adb)
+        self._other_adb: list[dict] = []
+        self._other_adb_busy = False
+        # mode switch buttons (all / single phone)
+        self.btn_single_mode = btn("Chỉ 1 máy", "phone", "topbtnGhost", lambda: self._switch_mode("pick"),
+                                   "Chỉ kết nối và hiển thị 1 điện thoại (mượt nhất)")
+        tl.addWidget(self.btn_single_mode)
+        self.btn_pick_phone = btn("Chọn máy khác", "phone", "topbtnGhost", lambda: self._switch_mode("pick"),
+                                  "Chọn điện thoại khác để hiển thị")
+        self.btn_pick_phone.hide()
+        tl.addWidget(self.btn_pick_phone)
+        self.btn_all_mode = btn("Điều khiển tất cả", "grid", "primary", lambda: self._switch_mode("all"),
+                                "Kết nối và điều khiển cả dàn điện thoại")
+        self.btn_all_mode.hide()
+        tl.addWidget(self.btn_all_mode)
+        for w in (self.btn_other_adb, self.btn_single_mode, self.btn_pick_phone, self.btn_all_mode):
+            w.setObjectName("topbtnGhost" if w is not self.btn_all_mode else "primary")
+            w.setStyleSheet("padding: 3px 6px; min-height: 22px; font-size: 11.5px;")
+
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tl.addWidget(spacer)
@@ -213,7 +239,8 @@ class MainWindow(QWidget, DialogsMixin):
         sbl.addWidget(self.size_slider)
         size_box.setToolTip(T("Kích thước ô"))
         tl.addWidget(size_box)
-        tl.addWidget(icon_btn("fit", "Vừa khít màn hình", "iconghost", self.fit_tiles))
+        self.btn_fit = icon_btn("fit", "Vừa khít màn hình", "iconghost", self.fit_tiles)
+        tl.addWidget(self.btn_fit)
         self.btn_hide_off = btn("Ẩn máy mất kết nối", "plug", "topbtnGhost", lambda: self.set_hide_offline(not self.hide_offline),
                                 "Chỉ hiển thị máy đang kết nối: ẩn các máy mất kết nối khỏi lưới (máy kết nối lại sẽ tự hiện). Bấm lại để hiện tất cả.")
         tl.addWidget(self.btn_hide_off)
@@ -241,7 +268,8 @@ class MainWindow(QWidget, DialogsMixin):
         tl.addWidget(self.btn_donate)
         self.btn_theme = icon_btn("sun", "Sáng/Tối", "iconghost", self.toggle_theme)
         tl.addWidget(self.btn_theme)
-        tl.addWidget(icon_btn("settings", "Cài đặt", "iconghost", self.dlg_settings))
+        self.btn_settings = icon_btn("settings", "Cài đặt", "iconghost", self.dlg_settings)
+        tl.addWidget(self.btn_settings)
 
         # Hide less important topbar widgets on narrow windows
         self._topbar_extra = [self.btn_live, size_box, self.btn_hide_off]
@@ -440,6 +468,87 @@ class MainWindow(QWidget, DialogsMixin):
         self.toast_host.show()
         self.toast_host.raise_()
 
+    def _apply_mode_ui(self):
+        one = self.single is not None
+        self.btn_single_mode.setVisible(not one)
+        self.btn_pick_phone.setVisible(one)
+        self.btn_all_mode.setVisible(one)
+        if not one:
+            return
+        self.setWindowTitle("ControlPhone — " + T("Chỉ hiển thị 1 điện thoại"))
+        for w in (self.btn_sidebar, self.sidebar, self.btn_sync, self.btn_solo, self.sort_sel,
+                  self.btn_hide_off, self.btn_fit, self.btn_live, self._topbar_extra[1] if self._topbar_extra else None,
+                  self.btn_other_adb, self.btn_single_mode):
+            if w is not None:
+                w.setVisible(False)
+        self.stat_sel.hide()
+        self._attach_viewer(True)
+        self.viewer.device_id = None
+        self.viewer.screen.clear_image()
+        self.viewer.title.setText(T("Đang kết nối…"))
+        self.viewer.sub.setText(self.single or "")
+        self.viewer.screen.set_overlay_text(T("Đang chờ điện thoại… (cắm USB và bật Gỡ lỗi USB)"))
+
+    def _switch_mode(self, mode: str):
+        import subprocess
+        import sys
+
+        from .. import __version__
+
+        cmd = [sys.executable, "-m", "controlphone", "--mode", mode, "--data-dir", str(self.store.data_dir)]
+        env = dict(os.environ)
+        if self.store.ui.get("lang"):
+            cmd += ["--lang", str(self.store.ui["lang"])]
+        try:
+            subprocess.Popen(cmd, env=env, start_new_session=True)
+        except OSError as e:
+            self.toast(str(e), "err")
+            return
+        self.close()
+
+    def _check_other_adb(self):
+        if self._other_adb_busy or not self.isVisible() or self._fake_mode:
+            return
+        self._other_adb_busy = True
+
+        def work():
+            try:
+                found = adb.find_other_servers()
+            except Exception:  # noqa: BLE001
+                found = []
+
+            def done():
+                self._other_adb_busy = False
+                self._other_adb = found
+                n = sum(len(o["serials"]) for o in found)
+                self.btn_other_adb.setText(icon("warn") + " " + T("{0} máy bị chương trình khác giữ — Giải phóng", n))
+                self.btn_other_adb.setVisible(n > 0 and self.single is None)
+
+            self._post(done)
+
+        threading.Thread(target=work, name="other-adb", daemon=True).start()
+
+    def _release_other_adb(self):
+        for o in list(self._other_adb):
+            import time as _time
+
+            started = _time.strftime("%H:%M %d/%m", _time.localtime(o.get("started") or 0))
+            msg = (
+                T("Có {0} máy đang bị một adb server khác giữ (cổng {1}, mở lúc {2}). Mỗi máy chỉ kết nối được với 1 adb server nên ControlPhone không thấy các máy này.",
+                  len(o["serials"]), o["port"], started)
+                + "\n\n"
+                + T("Giải phóng để ControlPhone nhận đủ máy? Chương trình đang dùng adb server đó (nếu có) sẽ mất kết nối tới các máy này.")
+            )
+            if not confirm(self, T("Có máy bị chương trình khác giữ"), msg, T("Giải phóng")):
+                continue
+            ok = adb.kill_server_on_port(o["port"])
+            self.toast(
+                T("Đã giải phóng {0} máy — ControlPhone sẽ nhận trong vài giây", len(o["serials"])) if ok
+                else T("Không tắt được adb server ở cổng {0}", o["port"]),
+                "ok" if ok else "err", 6000,
+            )
+        self._check_other_adb()
+
     def _wire_signals(self):
         self.bridge.devicesChanged.connect(self._schedule_refresh)
         self.bridge.log.connect(lambda lvl, m: self.toast(m, "err" if lvl in ("err", "error") else ""))
@@ -464,6 +573,8 @@ class MainWindow(QWidget, DialogsMixin):
             w.setVisible(not narrow)
         for w in getattr(self, "_topbar_more", []):
             w.setVisible(self.width() >= 1140)
+        if self.single is None:
+            self.btn_single_mode.setVisible(self.width() >= 1380)
         if hasattr(self, "viewer"):
             self.viewer.layout_viewer()
         if self.isVisible():
@@ -480,6 +591,13 @@ class MainWindow(QWidget, DialogsMixin):
         self._stats_timer.start()
         self._tick_timer.start()
         self._frame_timer.start()
+        if not self._fake_mode:
+            if not hasattr(self, "_other_adb_timer"):
+                self._other_adb_timer = QTimer(self)
+                self._other_adb_timer.setInterval(20000)
+                self._other_adb_timer.timeout.connect(self._check_other_adb)
+                self._other_adb_timer.start()
+            QTimer.singleShot(6000, self._check_other_adb)
         QTimer.singleShot(0, self._update_visibility)
 
     def closeEvent(self, e):
@@ -739,8 +857,29 @@ class MainWindow(QWidget, DialogsMixin):
                 self.close_viewer()
             else:
                 self.viewer.update_head()
+        self._update_single_mode()
         self._update_visibility()
         self.toast_host.relayout_toasts()
+
+    def _update_single_mode(self):
+        if self.single is None:
+            return
+        devs = [x for x in self.manager.list() if not x.pending]
+        d = devs[0] if devs else None
+        if d is not None and self.viewer.device_id is None and d.active_addr is not None:
+            self.open_viewer(d.id)
+        wait = None
+        if d is None:
+            pend = next((x for x in self.manager.list() if x.pending), None)
+            wait = T(pend.error) if (pend is not None and pend.error) else T("Đang chờ điện thoại… (cắm USB và bật Gỡ lỗi USB)")
+        elif d.status == "offline":
+            wait = T("Mất kết nối — đang chờ máy kết nối lại…")
+        elif (not d.is_online) and d.error:
+            wait = T(d.error)
+        if wait is not None:
+            self.viewer.screen.set_overlay_text(wait)
+        elif self.viewer.screen._image is None and not self.viewer.screen.showing_overlay:
+            self.viewer.screen.set_overlay_text(T("Đang mở luồng nét…"))
 
     def _wire_tile(self, tile: PhoneTile):
         tile.on_press = self._tile_press
@@ -1036,6 +1175,11 @@ class MainWindow(QWidget, DialogsMixin):
 
         act_code = {"down": P.ACTION_DOWN, "up": P.ACTION_UP, "move": P.ACTION_MOVE}[action]
         for d in t["targets"]:
+            rec = getattr(d, "recovery", None)
+            if rec is not None:
+                # recovery helper: 0 down, 1 move, 2 up
+                rec.touch({"down": 0, "move": 1, "up": 2}[action], p[0], p[1])
+                continue
             s = d.control_session
             if not s:
                 continue
@@ -1620,6 +1764,12 @@ class MainWindow(QWidget, DialogsMixin):
             ("ROOT: kiểm tra quyền root", "shield", lambda: self.batch("rootcheck", self.sel_ids(), None, "Kiểm tra root", True)),
             ("ROOT: cấy khoá uỷ quyền (khỏi hỏi \"Cho phép gỡ lỗi USB\")", "key", lambda: self.batch("pushkey", self.sel_ids(), None, "Cấy khoá uỷ quyền", True)),
             ("ROOT: bật ADB WiFi cố định (cổng 5555)", "shield", self.root_adb_wifi),
+            ("OTG/LAN: bật ADB qua mạng (trước khi chuyển box sang OTG)", "wifi", self.lan_prep_sel),
+            None,
+            ("Bàn phím điện thoại: TẮT (chỉ nhập từ PC)", "keyboard",
+             lambda: self.batch("pckbd", self.sel_ids(quiet=True), None, "Chỉ nhập từ PC", True)),
+            ("Bàn phím điện thoại: BẬT lại", "keyboard",
+             lambda: self.batch("phonekbd", self.sel_ids(quiet=True), None, "Bật lại bàn phím điện thoại", True)),
             None,
             ("Chỉ hiển thị các máy đã chọn", "eye", lambda: self.set_solo(self.sel_ids(quiet=True) or None)),
             ("Hiện lại tất cả máy", "grid", lambda: self.set_solo(None)) if self.store.state.get("solo") else None,
@@ -1633,9 +1783,22 @@ class MainWindow(QWidget, DialogsMixin):
 
     def _show_tile_menu(self, d: PhoneDevice, gpos: QPoint):
         if d.pending:
-            show_menu(make_menu(self, [(d.error or d.status, "info", None)]), gpos)
+            show_menu(make_menu(self, [(T(d.error) if d.error else d.status, "info", None)]), gpos)
             return
         one = [d.id]
+        if d.in_recovery:
+            items = [
+                (T("Phóng to #{0}", d.num), "maximize", lambda: self.open_viewer(d.id)),
+                ("TWRP: vuốt mở khoá màn hình", "unlock", lambda: self.phone_act([d], "unlock")),
+                ("Lệnh tuỳ chỉnh…", "terminal", lambda: self.dlg_shell(one)),
+                ("Đổi tên…", "type", lambda: self.rename_device(d)),
+                None,
+                ("Kết nối lại luồng hình", "refresh", lambda: self.manager.restart_sessions(d)),
+                ("Khởi động lại vào Recovery", "refresh", lambda: self.batch("rebootrecovery", one, None, "Khởi động vào Recovery")),
+                ("Khởi động lại vào Android", "power", lambda: self._reboot_one(d), True),
+            ]
+            show_menu(make_menu(self, items), gpos)
+            return
         ids = self.menu_targets(d)
         n = T(" ({0} máy)", len(ids)) if len(ids) > 1 else ""
 
@@ -1652,6 +1815,10 @@ class MainWindow(QWidget, DialogsMixin):
             (T("Mở Cài đặt") + n, "settings", lambda: shell_on("am start -a android.settings.SETTINGS 2>&1 | tail -1", "Cài đặt")),
             (T("Tiếp tục xem") + n, "play", lambda: self.set_paused(ids, False)) if self.manager.is_paused(d)
             else (T("Tạm dừng xem") + n, "pause", lambda: self.set_paused(ids, True)),
+            ("Chỉ nhập từ PC (bàn phím điện thoại đã tắt)" + n, "keyboard",
+             lambda: self.batch("phonekbd", ids, None, "Bật lại bàn phím điện thoại", True)) if d.pc_keyboard_on
+            else ("Bàn phím điện thoại: TẮT (chỉ nhập từ PC)" + n, "keyboard",
+                  lambda: self.batch("pckbd", ids, None, "Chỉ nhập từ PC", True)),
             (T("Chỉ hiển thị nhóm này ({0} máy)", len(ids)) if len(ids) > 1 else T("Chỉ hiển thị máy này"), "eye", lambda: self.set_solo(ids)),
             ("Hiện lại tất cả máy", "grid", lambda: self.set_solo(None)) if self.store.state.get("solo") else None,
             None,
@@ -1666,8 +1833,18 @@ class MainWindow(QWidget, DialogsMixin):
             ("WiFi → USB", "usb", lambda: self.to_usb(one)) if d.has_wifi else ("USB → WiFi", "wifi", lambda: self.to_wifi(one)),
             ("Kết nối lại luồng hình", "refresh", lambda: (self._restart_streams(one), self.toast("Đang kết nối lại…"))),
             ("Khởi động lại máy", "power", lambda: self._reboot_one(d), True),
+            ("Khởi động vào Recovery (TWRP)", "refresh", lambda: self._reboot_to_recovery(d), True),
         ]
         show_menu(make_menu(self, items), gpos)
+
+    def _reboot_to_recovery(self, d: PhoneDevice):
+        if not confirm(
+            self, "Khởi động vào Recovery",
+            T("Khởi động máy \"{0}\" vào Recovery (TWRP)? ControlPhone sẽ hiện màn hình recovery và điều khiển được; muốn quay lại thì chọn \"Khởi động lại vào Android\".", d.display_name),
+            "Vào Recovery", True,
+        ):
+            return
+        self.batch("rebootrecovery", [d.id], None, "Khởi động vào Recovery")
 
     def _show_adb_menu(self, d: PhoneDevice):
         ids = self.menu_targets(d)
@@ -1852,6 +2029,23 @@ class MainWindow(QWidget, DialogsMixin):
             return
         if confirm(self, "ADB WiFi cố định (root)", T("Bật ADB qua WiFi cố định (cổng 5555) trên {0} máy có root? ADB sẽ khởi động lại (mất kết nối vài giây), sau đó có thể kết nối WiFi ngay cả sau khi khởi động lại máy.", len(ids))):
             self.batch("rootadbwifi", ids, None, "ADB WiFi cố định", True)
+
+    def lan_prep_sel(self):
+        ids = [i for i in self.sel_ids(quiet=True) if (self.manager.get(i) and self.manager.get(i).has_usb)]
+        if not ids:
+            self.toast("Hãy chọn các máy đang cắm USB trước", "err")
+            return
+        no_root = sum(1 for i in ids if not (self.manager.get(i) and self.manager.get(i).root))
+        msg = T("Bật ADB qua mạng trên {0} máy đang cắm USB? ADB trên máy khởi động lại 1 lần (mất kết nối vài giây). Sau đó chuyển box sang OTG/LAN là ControlPhone tự kết nối lại qua mạng.", len(ids))
+        if no_root > 0:
+            msg += "\n\n" + T('{0} máy không root: chỉ giữ tới khi máy khởi động lại, và nếu lúc cho phép gỡ lỗi chưa tick "Luôn cho phép từ máy tính này" thì máy sẽ hỏi uỷ quyền lại.', no_root)
+        if not confirm(self, "OTG/LAN", msg, "Bật", no_root > 0):
+            return
+        if not self.store.settings.get("lanAuto"):
+            self.store.settings["lanAuto"] = True
+            self.store.save()
+            self.toast("Đã bật chế độ OTG/LAN: tự tìm máy trong mạng LAN", "ok", 5000)
+        self.batch("lanprep", ids, None, "OTG/LAN: bật ADB qua mạng", True)
 
     # ================= viewer =================
     def open_viewer(self, device_id: str):
